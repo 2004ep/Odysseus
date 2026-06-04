@@ -20,6 +20,12 @@ import pytest
 
 _REPO = Path(__file__).resolve().parent.parent
 _ADMIN_JS = _REPO / "static" / "js" / "admin.js"
+_SETTINGS_JS = _REPO / "static" / "js" / "settings.js"
+_GROUP_JS = _REPO / "static" / "js" / "group.js"
+_MODEL_PICKER_JS = _REPO / "static" / "js" / "modelPicker.js"
+_MODELS_JS = _REPO / "static" / "js" / "models.js"
+_PRESETS_JS = _REPO / "static" / "js" / "presets.js"
+_TASKS_JS = _REPO / "static" / "js" / "tasks.js"
 _INDEX_HTML = _REPO / "static" / "index.html"
 _HAS_NODE = shutil.which("node") is not None
 
@@ -110,6 +116,86 @@ def test_local_form_has_api_key_input():
     # like the cloud form's API-key input.
     tag = html[html.rfind("<input", 0, pos):html.index(">", pos) + 1]
     assert 'type="password"' in tag, f"local API key must be a password input: {tag}"
+
+
+def test_endpoint_toggle_refreshes_chatgpt_codex_status():
+    src = _ADMIN_JS.read_text(encoding="utf-8")
+    marker = "queryAll('[data-adm-toggle-ep]').forEach(btn => {"
+    start = src.index(marker)
+    end = src.index("queryAll('[data-adm-copy-url]')", start)
+    block = src[start:end]
+
+    assert "await _refreshAfterEndpointChange(epId)" in block
+    assert "if (_refreshChatgptCodexStatus) _refreshChatgptCodexStatus();" in block
+
+
+def test_chatgpt_codex_rows_hide_generic_endpoint_mutation_controls():
+    src = _ADMIN_JS.read_text(encoding="utf-8")
+    start = src.index("const rowHtml = data.map(ep => {")
+    end = src.index("queryAll('[data-adm-toggle-ep]')", start)
+    block = src[start:end]
+
+    assert "${isCodexProvider ? '' : `<button class=\"admin-btn-sm\"" in block
+    assert "${isCodexProvider ? '' : `<button class=\"admin-btn-delete\"" in block
+
+
+def test_current_session_clone_paths_preserve_endpoint_id():
+    group_src = _GROUP_JS.read_text(encoding="utf-8")
+    model_picker_src = _MODEL_PICKER_JS.read_text(encoding="utf-8")
+    models_src = _MODELS_JS.read_text(encoding="utf-8")
+    presets_src = _PRESETS_JS.read_text(encoding="utf-8")
+    tasks_src = _TASKS_JS.read_text(encoding="utf-8")
+
+    assert "const key = `${mid}::${item.endpoint_id || item.url || ''}`;" in model_picker_src
+    assert "const key = `${mid}::${item.endpoint_id || item.url || ''}`;" in group_src
+    assert "function _modelKey(m)" in model_picker_src
+    assert "function _modelKey(m)" in group_src
+    assert "const byKey = new Map();" in model_picker_src
+    assert "favs.some(x => _storedModelKey(x) === favKey)" in model_picker_src
+    assert "function _normalizeStoredModels(list, byId)" in model_picker_src
+    assert "const explicitMids = new Set(" in model_picker_src
+    assert "if (explicitMids.has(value))" in model_picker_src
+    assert "if (normalizedRecent.changed) _saveList(RECENT_KEY, normalizedRecent.list.slice(0, RECENT_MAX));" in model_picker_src
+    assert "_pushRecent(_modelRef(m));" in model_picker_src
+    assert "if (!modelId && !hadSessionModel && !_autoSelectingDefault" in model_picker_src
+    assert "function _favoriteIndex(favs, modelRef)" in models_src
+    assert "_toggleFavorite(mid, url, endpointId)" in models_src
+    assert "function _normalizeFavoriteRefs(favs, groups)" in models_src
+    assert "_favoriteIndex(favs, m) >= 0" in models_src
+    assert "typeof value === 'string' && value === modelRef.mid" not in models_src
+    assert "if (normalizedFavs.changed) _saveList(FAVORITES_KEY, normalizedFavs.list);" in model_picker_src
+    assert "s.endpoint_id = m.endpointId || ''" in model_picker_src
+    assert "s.endpoint_id = first.endpoint_id || ''" in model_picker_src
+    assert "endpointId: s.endpoint_id || ''" in group_src
+    assert "endpointId: p.endpointId || ''" in group_src
+    assert "models.find(m => _modelKey(m) === modelSel.value)" in group_src
+    assert "selected.add(key)" in group_src
+    assert "selected.delete(key)" in group_src
+    assert "selected.has(_modelKey(m))" in group_src
+    assert "function _renderModeButton(modeBtn)" in group_src
+    assert "_renderModeButton(modeBtn);" in group_src
+    assert "assignments[key]" in group_src
+    assert "models.filter(x => _modelKey(x) !== _modelKey(m))" in group_src
+    assert "String(m.endpointId || '') === String(p.endpointId)" in group_src
+    assert "|| models.find(m => m.mid === p.modelId)" not in group_src
+    assert "selected.add(m.mid)" not in group_src
+    assert "selected.has(m.mid)" not in group_src
+    assert "assignments[m.mid]" not in group_src
+    assert "if (models[0].endpointId) pfd.append('endpoint_id', models[0].endpointId);" in group_src
+    assert "if (m.endpointId) fd.append('endpoint_id', m.endpointId);" in group_src
+    assert "if (current.endpoint_id) fd.append('endpoint_id', current.endpoint_id);" in presets_src
+    assert "const entryCodexEpId = codexMatch ? decodeURIComponent(codexMatch[1]) : '';" in tasks_src
+    assert "if (!url && !entryCodexEpId)" in tasks_src
+    assert "exactEndpoint?.endpoint_id || entryCodexEpId" in tasks_src
+
+
+def test_ai_settings_filters_endpoints_not_visible_for_settings():
+    src = _SETTINGS_JS.read_text(encoding="utf-8")
+    start = src.index("async function _fetchModelEndpoints()")
+    end = src.index("function _endpointLabel", start)
+    block = src[start:end]
+
+    assert "settings_visible !== false" in block
 
 
 @pytest.mark.skipif(not _HAS_NODE, reason="node binary not on PATH")

@@ -360,6 +360,36 @@ class ModelEndpoint(TimestampMixin, Base):
     # is the historical default. When non-null, the model picker only shows
     # the endpoint to that user (admins always see everything).
     owner = Column(String, nullable=True, index=True)
+    # Provider integration metadata. Existing endpoints remain ordinary
+    # OpenAI-compatible API-key endpoints; ChatGPT/Codex endpoints point at
+    # encrypted per-user credentials instead of storing bearer headers here.
+    provider_type = Column(String, nullable=False, default="openai_compat")
+    credential_id = Column(String, nullable=True, index=True)
+    provider_config = Column(Text, nullable=True)
+
+
+class ChatgptCodexCredential(TimestampMixin, Base):
+    """Per-user ChatGPT OAuth tokens used for Codex backend consumption."""
+    __tablename__ = "chatgpt_codex_credentials"
+
+    id = Column(String, primary_key=True, index=True)
+    owner = Column(String, nullable=False, index=True)
+    email = Column(String, nullable=True)
+    account_id = Column(String, nullable=True, index=True)
+    chatgpt_user_id = Column(String, nullable=True)
+    plan_type = Column(String, nullable=True)
+    access_token = Column(EncryptedText, nullable=False)
+    refresh_token = Column(EncryptedText, nullable=False)
+    id_token = Column(EncryptedText, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
+    scopes = Column(Text, nullable=True)
+    last_refresh_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+
+    __table_args__ = (
+        Index('ix_chatgpt_codex_owner_active', 'owner', 'is_active'),
+    )
 
 class McpServer(TimestampMixin, Base):
     """Admin-configured MCP (Model Context Protocol) tool servers."""
@@ -614,6 +644,7 @@ class TaskRun(Base):
     tokens_used = Column(Integer, nullable=True)
     steps       = Column(Text, nullable=True)             # JSON log of agent tool calls
     model       = Column(String, nullable=True)           # model that actually ran (resolved at execution)
+    endpoint_url = Column(String, nullable=True)          # endpoint that actually ran (resolved at execution)
 
     task = relationship("ScheduledTask", backref=backref("runs", cascade="all, delete-orphan",
                         order_by="TaskRun.started_at.desc()"))
@@ -841,7 +872,7 @@ def _migrate_add_model_endpoint_refresh_columns():
         logging.getLogger(__name__).warning(f"model_endpoints refresh-policy migration failed: {e}")
 
 def _migrate_add_task_run_model_column():
-    """Add model column to task_runs if it doesn't exist (records which model ran)."""
+    """Add resolved model/endpoint columns to task_runs if missing."""
     import sqlite3
     db_path = DATABASE_URL.replace("sqlite:///", "")
     if not os.path.exists(db_path):
@@ -850,10 +881,17 @@ def _migrate_add_task_run_model_column():
         conn = sqlite3.connect(db_path)
         cursor = conn.execute("PRAGMA table_info(task_runs)")
         columns = [row[1] for row in cursor.fetchall()]
+        changed = False
         if columns and "model" not in columns:
             conn.execute("ALTER TABLE task_runs ADD COLUMN model TEXT")
-            conn.commit()
+            changed = True
             logging.getLogger(__name__).info("Migrated: added 'model' column to task_runs")
+        if columns and "endpoint_url" not in columns:
+            conn.execute("ALTER TABLE task_runs ADD COLUMN endpoint_url TEXT")
+            changed = True
+            logging.getLogger(__name__).info("Migrated: added 'endpoint_url' column to task_runs")
+        if changed:
+            conn.commit()
         conn.close()
     except Exception as e:
         logging.getLogger(__name__).warning(f"task_runs model migration failed: {e}")
@@ -1573,6 +1611,7 @@ def init_db():
     _migrate_add_model_endpoint_refresh_columns()
     _migrate_add_model_endpoint_owner_column()
     _migrate_add_supports_tools_column()
+    _migrate_add_model_endpoint_provider_columns()
     _migrate_add_task_run_model_column()
     _migrate_add_owner_column()
     _migrate_add_document_archived_column()
@@ -1601,6 +1640,29 @@ def init_db():
     _migrate_encrypt_email_passwords()
     _migrate_encrypt_signatures()
     _migrate_encrypt_endpoint_keys()
+    _migrate_encrypt_chatgpt_codex_tokens()
+
+
+def _migrate_add_model_endpoint_provider_columns():
+    """Add provider metadata used by non-API-key endpoint integrations."""
+    import sqlite3
+    db_path = DATABASE_URL.replace("sqlite:///", "")
+    if not os.path.exists(db_path):
+        return
+    try:
+        conn = sqlite3.connect(db_path)
+        cursor = conn.execute("PRAGMA table_info(model_endpoints)")
+        columns = [row[1] for row in cursor.fetchall()]
+        if columns and "provider_type" not in columns:
+            conn.execute("ALTER TABLE model_endpoints ADD COLUMN provider_type TEXT NOT NULL DEFAULT 'openai_compat'")
+        if columns and "credential_id" not in columns:
+            conn.execute("ALTER TABLE model_endpoints ADD COLUMN credential_id TEXT")
+        if columns and "provider_config" not in columns:
+            conn.execute("ALTER TABLE model_endpoints ADD COLUMN provider_config TEXT")
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"model endpoint provider-column migration skipped: {e}")
 
 
 def _migrate_add_email_smtp_security():
@@ -1651,6 +1713,38 @@ def _migrate_encrypt_endpoint_keys():
                 logger.info(f"Encrypted plaintext API key on {migrated} endpoint row(s)")
     except Exception as e:
         logger.warning(f"Endpoint-key encryption migration skipped: {e}")
+
+
+def _migrate_encrypt_chatgpt_codex_tokens():
+    """Encrypt any plaintext ChatGPT/Codex OAuth tokens. Idempotent."""
+    try:
+        from src.secret_storage import encrypt, is_encrypted
+    except Exception as e:
+        logger.warning(f"secret_storage import failed; skipping ChatGPT token migration: {e}")
+        return
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text(
+                "SELECT id, access_token, refresh_token, id_token FROM chatgpt_codex_credentials"
+            )).fetchall()
+            migrated = 0
+            for rid, access_token, refresh_token, id_token in rows:
+                updates = {}
+                if access_token and not is_encrypted(access_token):
+                    updates["access_token"] = encrypt(access_token)
+                if refresh_token and not is_encrypted(refresh_token):
+                    updates["refresh_token"] = encrypt(refresh_token)
+                if id_token and not is_encrypted(id_token):
+                    updates["id_token"] = encrypt(id_token)
+                if updates:
+                    sets = ", ".join(f"{k} = :{k}" for k in updates)
+                    conn.execute(text(f"UPDATE chatgpt_codex_credentials SET {sets} WHERE id = :id"), {**updates, "id": rid})
+                    migrated += 1
+            if migrated:
+                conn.commit()
+                logger.info(f"Encrypted plaintext ChatGPT/Codex token(s) on {migrated} row(s)")
+    except Exception as e:
+        logger.warning(f"ChatGPT/Codex token encryption migration skipped: {e}")
 
 
 def _migrate_encrypt_signatures():

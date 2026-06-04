@@ -91,6 +91,38 @@ def _skill_test_task(skill: dict) -> str:
     )
 
 
+def _assert_chatgpt_codex_url_visible(endpoint_url: str | None, owner: str | None) -> None:
+    try:
+        from services.chatgpt_codex import (
+            PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+            endpoint_id_from_internal_url,
+            endpoint_visible_to_owner,
+            is_internal_url,
+        )
+    except Exception:
+        if str(endpoint_url or "").startswith("odysseus://chatgpt-codex/"):
+            raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+        return
+    if not is_internal_url(endpoint_url):
+        return
+    endpoint_id = endpoint_id_from_internal_url(endpoint_url)
+    if not endpoint_id:
+        raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+    from core.database import ModelEndpoint, SessionLocal
+
+    db = SessionLocal()
+    try:
+        ep = db.query(ModelEndpoint).filter(
+            ModelEndpoint.id == endpoint_id,
+            ModelEndpoint.provider_type == CHATGPT_CODEX_PROVIDER_TYPE,
+            ModelEndpoint.is_enabled == True,
+        ).first()
+        if not ep or not endpoint_visible_to_owner(ep, owner or ""):
+            raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+    finally:
+        db.close()
+
+
 async def _eval_skill_run(skill_md: str, task: str, transcript: str,
                           url: str, model: str, headers: Optional[dict]) -> dict:
     """LLM-as-judge: grade a skill test run from its transcript. Advisory only.
@@ -1014,7 +1046,7 @@ def _resolve_audit_models(owner=None):
             spec = (get_setting("teacher_model", "") or "").strip()
             if spec:
                 from src.ai_interaction import _resolve_model
-                t_url, t_model, t_headers = _resolve_model(spec)
+                t_url, t_model, t_headers = _resolve_model(spec, owner=owner)
                 if t_url and t_model:
                     teacher = (t_url, t_model, t_headers)
     except Exception as e:
@@ -1295,6 +1327,7 @@ def setup_skills_routes(skills_manager: SkillsManager) -> APIRouter:
             model = model or ((body.get("model") or "").strip() or None)
             if headers is None and isinstance(body.get("headers"), dict):
                 headers = body.get("headers")
+        _assert_chatgpt_codex_url_visible(url, user)
         if not url or not model:
             raise HTTPException(400, "No model configured — set a Default or Utility model in Settings.")
 

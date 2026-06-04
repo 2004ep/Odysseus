@@ -169,7 +169,7 @@ let _aiEndpointRefreshInFlight = null;
 async function _fetchModelEndpoints() {
   const epRes = await fetch('/api/model-endpoints', { credentials: 'same-origin' });
   const endpoints = await epRes.json();
-  return Array.isArray(endpoints) ? endpoints : [];
+  return Array.isArray(endpoints) ? endpoints.filter(ep => ep && ep.settings_visible !== false) : [];
 }
 
 function _endpointLabel(ep) {

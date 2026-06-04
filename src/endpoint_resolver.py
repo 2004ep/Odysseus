@@ -13,6 +13,12 @@ from urllib.parse import urlparse, urlunparse
 
 from src.database import SessionLocal, ModelEndpoint
 from src.llm_core import _detect_provider, _host_match
+from services.chatgpt_codex import (
+    PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+    endpoint_visible_to_owner as _chatgpt_codex_endpoint_visible_to_owner,
+    internal_url_for_endpoint as _chatgpt_codex_internal_url,
+    is_internal_url as _is_chatgpt_codex_internal_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +171,8 @@ def _ollama_api_root(base: str) -> str:
 
 def build_chat_url(base: str) -> str:
     """Return the correct chat endpoint URL for a given base."""
+    if _is_chatgpt_codex_internal_url(base):
+        return base
     base = resolve_url(base)
     provider = _detect_provider(base)
     if provider == "anthropic":
@@ -176,6 +184,8 @@ def build_chat_url(base: str) -> str:
 
 def build_models_url(base: str) -> str:
     """Return the provider-specific model-list endpoint URL for a base."""
+    if _is_chatgpt_codex_internal_url(base):
+        return base
     base = resolve_url(base)
     provider = _detect_provider(base)
     if provider == "anthropic":
@@ -187,6 +197,8 @@ def build_models_url(base: str) -> str:
 
 def build_headers(api_key: Optional[str], base: str) -> Dict[str, str]:
     """Build auth headers for an endpoint."""
+    if _is_chatgpt_codex_internal_url(base):
+        return {}
     provider = _detect_provider(base)
     headers: Dict[str, str] = {}
     if provider == "anthropic":
@@ -271,10 +283,17 @@ def resolve_endpoint(
             ep = ep.first()
         if not ep:
             return fallback_url, fallback_model, fallback_headers
+        if not _chatgpt_codex_endpoint_visible_to_owner(ep, owner or ""):
+            return fallback_url, fallback_model, fallback_headers
 
-        base = normalize_base(ep.base_url)
-        chat_url = build_chat_url(base)
-        headers = build_headers(ep.api_key, base)
+        if getattr(ep, "provider_type", "openai_compat") == CHATGPT_CODEX_PROVIDER_TYPE:
+            base = _chatgpt_codex_internal_url(ep.id)
+            chat_url = base
+            headers = {}
+        else:
+            base = normalize_base(ep.base_url)
+            chat_url = build_chat_url(base)
+            headers = build_headers(ep.api_key, base)
 
         # Discard a configured model the user has since disabled on the
         # endpoint (e.g. a stale `default_model` left pointing at a now-hidden
@@ -316,9 +335,16 @@ def resolve_endpoint_by_id(
         ep = q.first()
         if not ep:
             return None
-        base = normalize_base(ep.base_url)
-        chat_url = build_chat_url(base)
-        headers = build_headers(ep.api_key, base)
+        if not _chatgpt_codex_endpoint_visible_to_owner(ep, owner or ""):
+            return None
+        if getattr(ep, "provider_type", "openai_compat") == CHATGPT_CODEX_PROVIDER_TYPE:
+            base = _chatgpt_codex_internal_url(ep.id)
+            chat_url = base
+            headers = {}
+        else:
+            base = normalize_base(ep.base_url)
+            chat_url = build_chat_url(base)
+            headers = build_headers(ep.api_key, base)
         m = (model or "").strip()
         # Drop a model the user disabled on the endpoint, then pick the first
         # enabled chat model rather than a hidden one.

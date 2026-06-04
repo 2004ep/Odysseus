@@ -11,7 +11,7 @@ import logging
 
 from core.database import Comparison, SessionLocal
 from core.session_manager import SessionManager
-from src.auth_helpers import get_current_user
+from src.auth_helpers import effective_user, owner_filter
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +33,43 @@ def _owned_endpoint_by_url(db, base_url, owner):
     legacy mode).
     """
     from core.database import ModelEndpoint
-    from src.auth_helpers import owner_filter
     q = db.query(ModelEndpoint).filter(ModelEndpoint.base_url == base_url)
     return owner_filter(q, ModelEndpoint, owner).first()
+
+
+def _assert_chatgpt_codex_compare_endpoint_visible(endpoint_url: str, user: str | None) -> None:
+    """Reject raw internal Codex endpoint URLs outside the caller's ownership."""
+    try:
+        from services.chatgpt_codex import (
+            PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+            endpoint_id_from_internal_url,
+            endpoint_visible_to_owner,
+            is_internal_url,
+        )
+    except Exception:
+        if str(endpoint_url or "").startswith("odysseus://chatgpt-codex/"):
+            raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+        return
+
+    if not is_internal_url(endpoint_url):
+        return
+    endpoint_id = endpoint_id_from_internal_url(endpoint_url)
+    if not endpoint_id:
+        raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+
+    from core.database import ModelEndpoint
+
+    db = SessionLocal()
+    try:
+        ep = db.query(ModelEndpoint).filter(
+            ModelEndpoint.id == endpoint_id,
+            ModelEndpoint.provider_type == CHATGPT_CODEX_PROVIDER_TYPE,
+            ModelEndpoint.is_enabled == True,
+        ).first()
+        if not ep or not endpoint_visible_to_owner(ep, user or ""):
+            raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+    finally:
+        db.close()
 
 
 class RecordVoteRequest(BaseModel):
@@ -66,7 +100,7 @@ def setup_compare_routes(session_manager: SessionManager):
         comp_id = str(uuid.uuid4())
         sid_a = str(uuid.uuid4())
         sid_b = str(uuid.uuid4())
-        user = getattr(request.state, 'current_user', None)
+        user = effective_user(request)
 
         # Blind mapping: randomly assign left/right
         blind = str(is_blind).lower() == "true"
@@ -89,6 +123,7 @@ def setup_compare_routes(session_manager: SessionManager):
 
         # Create ephemeral sessions (prefixed [CMP])
         for sid, model, endpoint in [(sid_a, model_a, endpoint_a), (sid_b, model_b, endpoint_b)]:
+            _assert_chatgpt_codex_compare_endpoint_visible(endpoint, user)
             name = f"[CMP] {slot_name[sid]}" if blind else f"[CMP] {model.split('/')[-1]}"
             session_manager.create_session(
                 session_id=sid,
@@ -153,7 +188,7 @@ def setup_compare_routes(session_manager: SessionManager):
         winner: str = Form(...),  # "left", "right", or "tie"
     ):
         """Record the user's vote and reveal model names if blind."""
-        user = get_current_user(request)
+        user = effective_user(request)
         db = SessionLocal()
         try:
             comp = db.query(Comparison).filter(Comparison.id == comp_id).first()
@@ -195,7 +230,7 @@ def setup_compare_routes(session_manager: SessionManager):
     @router.post("/record")
     def record_comparison(request: Request, body: RecordVoteRequest):
         """Lightweight endpoint to record a comparison vote from the frontend."""
-        user = get_current_user(request)
+        user = effective_user(request)
         comp_id = str(uuid.uuid4())
 
         model_a = body.models[0] if len(body.models) > 0 else ""
@@ -232,7 +267,7 @@ def setup_compare_routes(session_manager: SessionManager):
     @router.get("/history")
     def list_comparisons(request: Request):
         """List past comparisons."""
-        user = get_current_user(request)
+        user = effective_user(request)
         db = SessionLocal()
         try:
             q = db.query(Comparison)
@@ -258,7 +293,7 @@ def setup_compare_routes(session_manager: SessionManager):
     @router.delete("/{comp_id}")
     def delete_comparison(request: Request, comp_id: str):
         """Delete a comparison and its ephemeral sessions."""
-        user = get_current_user(request)
+        user = effective_user(request)
         db = SessionLocal()
         try:
             comp = db.query(Comparison).filter(Comparison.id == comp_id).first()

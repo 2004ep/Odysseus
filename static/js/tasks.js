@@ -1306,6 +1306,8 @@ function _showForm(existing, initTaskType, initTriggerType) {
 
   // Populate model dropdown from /api/models. Value is "endpoint_url::model"
   // so a single field encodes both the model name and which endpoint to call.
+  // endpoint_id rides in data-endpoint-id so OAuth-backed providers can be
+  // resolved server-side under the current owner.
   // Blank value (option 0) = inherit session default.
   fetch(`${API_BASE}/api/models`, { credentials: 'same-origin' })
     .then(r => r.json())
@@ -1324,6 +1326,7 @@ function _showForm(existing, initTaskType, initTriggerType) {
         for (const m of all) {
           const opt = document.createElement('option');
           opt.value = `${it.url}::${m}`;
+          opt.dataset.endpointId = it.endpoint_id || '';
           opt.textContent = m;
           if (opt.value === curKey) opt.selected = true;
           group.appendChild(opt);
@@ -1331,11 +1334,17 @@ function _showForm(existing, initTaskType, initTriggerType) {
         modelSel.appendChild(group);
       }
       // Preserve a previously-set pairing even if /api/models doesn't list it
-      // anymore (e.g. endpoint disabled). Shows so the user knows it's set.
+      // anymore (e.g. endpoint disabled). For ChatGPT/Codex rows, keep the
+      // visible selection but do not resubmit the raw internal URL without a
+      // current endpoint_id when saving unrelated edits.
+      const isStaleCodexPairing = /^odysseus:\/\/chatgpt-codex\//i.test(existing?.endpoint_url || '');
       if (curKey && modelSel.value !== curKey) {
         const opt = document.createElement('option');
         opt.value = curKey;
-        opt.textContent = `${existing.model} (unlisted endpoint)`;
+        opt.textContent = isStaleCodexPairing
+          ? `${existing.model} (ChatGPT/Codex unavailable)`
+          : `${existing.model} (unlisted endpoint)`;
+        if (isStaleCodexPairing) opt.dataset.preserveCurrent = '1';
         opt.selected = true;
         modelSel.appendChild(opt);
       }
@@ -1398,11 +1407,15 @@ function _showForm(existing, initTaskType, initTriggerType) {
     // Model / endpoint override. Blank = inherit session default. Otherwise
     // value is `endpoint_url::model_id`.
     const modelVal = document.getElementById('task-form-model')?.value || '';
+    const modelOption = document.getElementById('task-form-model')?.selectedOptions?.[0] || null;
     if (modelVal) {
-      const idx = modelVal.indexOf('::');
-      if (idx > 0) {
-        payload.endpoint_url = modelVal.slice(0, idx);
-        payload.model = modelVal.slice(idx + 2);
+      if (modelOption?.dataset?.preserveCurrent !== '1') {
+        const idx = modelVal.indexOf('::');
+        if (idx > 0) {
+          payload.endpoint_url = modelVal.slice(0, idx);
+          payload.model = modelVal.slice(idx + 2);
+          if (modelOption?.dataset?.endpointId) payload.endpoint_id = modelOption.dataset.endpointId;
+        }
       }
     } else {
       // Explicitly clear so a previously-pinned task can return to default.
@@ -2068,13 +2081,33 @@ async function _openResultInChat(entry) {
       catch { return []; }
     })();
     if (entry.model) {
-      // Find an online endpoint that serves the task's model.
-      const match = items.find(it => !it.offline && (it.models || []).includes(entry.model));
-      if (match) { url = match.url; model = entry.model; epId = match.endpoint_id || ''; }
-      else if (entry.endpointUrl) {
+      const _normEndpoint = (value) => String(value || '').replace(/\/+$/, '');
+      const _servesModel = (it, mid) => ((it.models || []).concat(it.models_extra || [])).includes(mid);
+      const codexMatch = /^odysseus:\/\/chatgpt-codex\/([^/?#]+)/i.exec(entry.endpointUrl || '');
+      const entryCodexEpId = codexMatch ? decodeURIComponent(codexMatch[1]) : '';
+      if (entry.endpointUrl) {
+        const exactEndpoint = items.find(it => _normEndpoint(it.url) === _normEndpoint(entry.endpointUrl));
+        if (exactEndpoint) {
+          epId = exactEndpoint.endpoint_id || entryCodexEpId || '';
+          if (!exactEndpoint.offline) {
+            url = exactEndpoint.url || entry.endpointUrl;
+            model = entry.model;
+          }
+        }
+      }
+      if (!url && !entryCodexEpId) {
+        // Find an online endpoint that serves the task's model.
+        const match = items.find(it => !it.offline && _servesModel(it, entry.model));
+        if (match) { url = match.url; model = entry.model; epId = match.endpoint_id || ''; }
+      }
+      if (!url && entry.endpointUrl) {
         // Endpoint known but not in the live list (e.g. cookbook model
         // not currently served) — try it anyway with skip_validation.
-        url = entry.endpointUrl; model = entry.model;
+        const exactEndpoint = items.find(it => _normEndpoint(it.url) === _normEndpoint(entry.endpointUrl));
+        if (exactEndpoint?.endpoint_id || entryCodexEpId) epId = exactEndpoint?.endpoint_id || entryCodexEpId;
+        if (!/^odysseus:\/\/chatgpt-codex\//i.test(entry.endpointUrl) || epId) {
+          url = entry.endpointUrl; model = entry.model;
+        }
       }
     }
     if (!url) {

@@ -13,6 +13,7 @@ import os
 import sys
 import types
 import asyncio
+import importlib.util
 import pytest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -74,19 +75,19 @@ def _auth_regressions_stubs(monkeypatch):
         CalendarCal=MagicMock(), CalendarEvent=MagicMock(),
         Document=MagicMock(), DocumentVersion=MagicMock(),
         GalleryImage=MagicMock(), GalleryAlbum=MagicMock(), Note=MagicMock(),
-        McpServer=MagicMock(),
+        McpServer=MagicMock(), ChatgptCodexCredential=MagicMock(),
     )
     auth = _ensure_stub("core.auth", AuthManager=MagicMock())
     ep = _ensure_stub("src.endpoint_resolver",
         resolve_endpoint=MagicMock(return_value=("", "", {})),
         normalize_base=MagicMock(),
         build_chat_url=MagicMock(),
+        build_models_url=MagicMock(),
         build_headers=MagicMock(),
     )
     monkeypatch.setitem(sys.modules, "core.database", db)
     monkeypatch.setitem(sys.modules, "core.auth", auth)
     monkeypatch.setitem(sys.modules, "src.endpoint_resolver", ep)
-
 
 from fastapi import HTTPException
 
@@ -293,7 +294,7 @@ def test_research_spinoff_rejects_wrong_owner():
 # pop_notifications owner filter
 # ---------------------------------------------------------------------------
 
-def test_pop_notifications_owner_filtered():
+def test_pop_notifications_owner_filtered(monkeypatch):
     """pop_notifications(owner='alice') must return only alice's items.
     bob's and legacy ownerless items stay behind in the queue."""
     # Build a minimal scheduler instance that we can hit directly.
@@ -306,7 +307,10 @@ def test_pop_notifications_owner_filtered():
               "src.agent_loop", "src.session_manager"]:
         if s not in sys.modules:
             mod = types.ModuleType(s)
-            sys.modules[s] = mod
+            if s == "src.endpoint_resolver":
+                mod.resolve_endpoint = _MM(return_value=("", "", {}))
+                mod.resolve_utility_fallback_candidates = _MM(return_value=[])
+            monkeypatch.setitem(sys.modules, s, mod)
     from src.task_scheduler import TaskScheduler
     sch = TaskScheduler.__new__(TaskScheduler)  # bypass __init__ network etc.
     sch._pending_notifications = []

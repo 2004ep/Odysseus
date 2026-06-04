@@ -410,6 +410,7 @@ function initPersistentChat() {
       if (current) {
         fd.append('endpoint_url', current.endpoint_url || '');
         fd.append('model', current.model || '');
+        if (current.endpoint_id) fd.append('endpoint_id', current.endpoint_id);
         fd.append('skip_validation', 'true');
       }
       const res = await fetch(`${API_BASE}/api/session`, { method: 'POST', body: fd });

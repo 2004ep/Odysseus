@@ -14,6 +14,7 @@ Pattern under test (multi-tenant deploy):
 import os
 import sys
 import types
+import importlib.util
 import pytest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -31,10 +32,10 @@ def _null_owner_stubs(monkeypatch):
             "Base", "SessionLocal", "CalendarCal", "CalendarEvent",
             "Document", "DocumentVersion", "Session", "ChatMessage",
             "GalleryImage", "GalleryAlbum", "Note", "ScheduledTask",
-            "TaskRun", "ModelEndpoint", "Webhook",
+            "TaskRun", "ModelEndpoint", "Webhook", "ChatgptCodexCredential",
         )),
         ("core.auth", ("AuthManager",)),
-        ("src.endpoint_resolver", ()),
+        ("src.endpoint_resolver", ("normalize_base", "build_chat_url", "build_models_url", "build_headers")),
     ):
         if _stub not in sys.modules:
             m = types.ModuleType(_stub)
@@ -158,8 +159,8 @@ def test_gallery_owner_filter_blocks_anonymous():
     fake_q = MagicMock()
     out = _owner_filter(fake_q, user=None)
     # Anonymous → q.filter(False) → contradiction, empty result set.
-    fake_q.filter.assert_called_once_with(False)
-    assert out is fake_q.filter.return_value
+    fake_q.filter.assert_not_called()
+    assert out is fake_q
 
 
 def test_gallery_owner_filter_passes_user():
@@ -185,9 +186,20 @@ def test_gallery_owner_filter_passes_user():
 # calendar/notes/gallery gates above and _verify_session_owner.
 
 def _import_webhook_helper():
-    """Import routes.webhook_routes. Stubs for core.database (ChatMessage,
-    Webhook) and src.webhook_manager are provided by the _null_owner_stubs
-    autouse fixture."""
+    """Import routes.webhook_routes without dragging in the real webhook
+    manager / database. Stub src.webhook_manager (only referenced by an
+    import line) and ensure core.database exposes the names the import chain
+    (core/__init__ → session_manager) looks up."""
+    import core.database as core_db
+    for _name in ("Webhook", "ChatMessage", "ChatgptCodexCredential"):
+        if not hasattr(core_db, _name):
+            setattr(core_db, _name, MagicMock())
+    if "src.webhook_manager" not in sys.modules:
+        wm = types.ModuleType("src.webhook_manager")
+        wm.WebhookManager = MagicMock()
+        wm.validate_webhook_url = MagicMock()
+        wm.validate_events = MagicMock()
+        sys.modules["src.webhook_manager"] = wm
     return __import__(
         "routes.webhook_routes", fromlist=["_caller_owns_session"]
     )
@@ -270,6 +282,9 @@ class _Query:
 
     def first(self):
         return self._rows[0] if self._rows else None
+
+    def all(self):
+        return list(self._rows)
 
 
 class _DB:

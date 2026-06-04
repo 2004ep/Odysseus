@@ -42,16 +42,56 @@ function _loadFavorites() {
 function _saveFavorites(list) {
   Storage.setJSON(FAVORITES_KEY, list);
 }
-function _isFavorite(mid) {
-  return _loadFavorites().includes(mid);
+function _modelKey(modelRef) {
+  if (!modelRef) return '';
+  return `${modelRef.mid || ''}::${modelRef.endpointId || modelRef.url || ''}`;
 }
-function _toggleFavorite(mid) {
+function _storedModelKey(value) {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  return value.key || `${value.mid || ''}::${value.endpointId || value.url || ''}`;
+}
+function _favoriteRef(mid, url, endpointId) {
+  return { key: _modelKey({ mid, url, endpointId }), mid, endpointId: endpointId || '', url: url || '' };
+}
+function _favoriteIndex(favs, modelRef) {
+  const key = _modelKey(modelRef);
+  return favs.findIndex(value => _storedModelKey(value) === key);
+}
+function _isFavorite(mid, url, endpointId) {
+  return _favoriteIndex(_loadFavorites(), { mid, url, endpointId }) >= 0;
+}
+function _toggleFavorite(mid, url, endpointId) {
+  const ref = _favoriteRef(mid, url, endpointId);
   const favs = _loadFavorites();
-  const idx = favs.indexOf(mid);
+  const idx = _favoriteIndex(favs, ref);
   if (idx >= 0) favs.splice(idx, 1);
-  else favs.push(mid);
+  else favs.push(ref);
   _saveFavorites(favs);
   return idx < 0; // returns true if now favorited
+}
+function _normalizeFavoriteRefs(favs, groups) {
+  const byId = new Map();
+  for (const cat of ['local', 'api']) {
+    for (const epModels of Object.values(groups[cat] || {})) {
+      for (const m of epModels) {
+        if (!byId.has(m.mid)) byId.set(m.mid, m);
+      }
+    }
+  }
+  let changed = false;
+  const next = favs.map(value => {
+    if (typeof value === 'string') {
+      const m = byId.get(value);
+      if (m) {
+        changed = true;
+        return _favoriteRef(m.mid, m.url, m.endpointId);
+      }
+    }
+    return value;
+  });
+  if (changed) _saveFavorites(next);
+  return next;
 }
 
 // ── Usage tracking ──
@@ -103,16 +143,16 @@ function _buildModelRow(mid, url, displayName, endpointId, offline, modelType) {
   const _favColor = modelColor(mid);
   const _logo = providerLogo(mid);
   if (_logo) {
-    fav.className = 'model-fav-btn provider-logo' + (_isFavorite(mid) ? ' active' : '');
+    fav.className = 'model-fav-btn provider-logo' + (_isFavorite(mid, url, endpointId) ? ' active' : '');
     fav.innerHTML = _logo;
     fav.style.opacity = '0.4';
   } else {
-    fav.className = 'model-fav-btn' + (_isFavorite(mid) ? ' active' : '');
+    fav.className = 'model-fav-btn' + (_isFavorite(mid, url, endpointId) ? ' active' : '');
   }
   fav.title = 'Toggle favorite';
   fav.addEventListener('click', (e) => {
     e.stopPropagation();
-    const nowFav = _toggleFavorite(mid);
+    const nowFav = _toggleFavorite(mid, url, endpointId);
     fav.classList.toggle('active', nowFav);
     uiModule.showToast(nowFav ? 'Favorited' : 'Unfavorited');
     refreshModels();
@@ -178,7 +218,7 @@ export async function refreshModels(force = false) {
     _loadingSpinner.start();
     try {
       if (!_fetchInflight) {
-        _fetchInflight = fetch(`${API_BASE}/api/models`, { credentials: 'same-origin' })
+        _fetchInflight = fetch(`${API_BASE}/api/models${force ? '?refresh=true' : ''}`, { credentials: 'same-origin' })
           .then(async (res) => {
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             return res.json();
@@ -238,14 +278,14 @@ export async function refreshModels(force = false) {
     }
 
     // ── Render Favorites section on top ──
-    const favs = _loadFavorites();
+    const favs = _normalizeFavoriteRefs(_loadFavorites(), groups);
     if (favs.length > 0) {
       const favModels = [];
       // Collect favorited models from all groups (keep them in originals too)
       for (const cat of ['local', 'api']) {
         for (const [epName, epModels] of Object.entries(groups[cat])) {
           for (const m of epModels) {
-            if (favs.includes(m.mid)) {
+            if (_favoriteIndex(favs, m) >= 0) {
               favModels.push(m);
             }
           }
@@ -262,7 +302,7 @@ export async function refreshModels(force = false) {
         const usage = _loadUsage();
         favModels.sort((a, b) => ((usage[b.mid] || {}).count || 0) - ((usage[a.mid] || {}).count || 0));
       } else {
-        favModels.sort((a, b) => favs.indexOf(a.mid) - favs.indexOf(b.mid));
+        favModels.sort((a, b) => _favoriteIndex(favs, a) - _favoriteIndex(favs, b));
       }
 
       if (favModels.length > 0) {

@@ -21,7 +21,7 @@ from src.chat_helpers import coerce_message_and_session
 from src.endpoint_resolver import normalize_base as _normalize_base, build_chat_url
 from src.prompt_security import untrusted_context_message
 from core.exceptions import SessionNotFoundError
-from src.auth_helpers import get_current_user
+from src.auth_helpers import effective_user, get_current_user
 from routes.session_routes import _verify_session_owner
 from routes.document_helpers import _owner_session_filter
 from core.database import SessionLocal, get_session_mode, set_session_mode
@@ -84,6 +84,13 @@ def _clear_orphaned_session_endpoint(sess, owner: str | None = None) -> bool:
             q = owner_filter(q, ModelEndpoint, owner)
         endpoints = q.all()
         for ep in endpoints:
+            try:
+                from services.chatgpt_codex import endpoint_visible_to_owner
+                if not endpoint_visible_to_owner(ep, owner or ""):
+                    continue
+            except Exception:
+                if getattr(ep, "provider_type", "openai_compat") == "chatgpt_codex":
+                    continue
             if _session_url_matches_endpoint(sess.endpoint_url or "", ep.base_url or ""):
                 return False
         db_session = db.query(DBSession).filter(DBSession.id == sess.id).first()
@@ -99,6 +106,36 @@ def _clear_orphaned_session_endpoint(sess, owner: str | None = None) -> bool:
     except Exception:
         db.rollback()
         return False
+    finally:
+        db.close()
+
+
+def _assert_chatgpt_codex_url_visible(endpoint_url: str | None, owner: str | None) -> None:
+    try:
+        from services.chatgpt_codex import (
+            PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+            endpoint_id_from_internal_url,
+            endpoint_visible_to_owner,
+            is_internal_url,
+        )
+    except Exception:
+        if str(endpoint_url or "").startswith("odysseus://chatgpt-codex/"):
+            raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+        return
+    if not is_internal_url(endpoint_url):
+        return
+    endpoint_id = endpoint_id_from_internal_url(endpoint_url)
+    if not endpoint_id:
+        raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+    db = SessionLocal()
+    try:
+        ep = db.query(ModelEndpoint).filter(
+            ModelEndpoint.id == endpoint_id,
+            ModelEndpoint.provider_type == CHATGPT_CODEX_PROVIDER_TYPE,
+            ModelEndpoint.is_enabled == True,
+        ).first()
+        if not ep or not endpoint_visible_to_owner(ep, owner or ""):
+            raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
     finally:
         db.close()
 
@@ -186,6 +223,13 @@ def _recover_empty_session_model(sess, session_id: str, owner: str | None = None
                 q = owner_filter(q, ModelEndpoint, owner)
             endpoints = q.all()
             for cand in endpoints:
+                try:
+                    from services.chatgpt_codex import endpoint_visible_to_owner
+                    if not endpoint_visible_to_owner(cand, owner or ""):
+                        continue
+                except Exception:
+                    if getattr(cand, "provider_type", "openai_compat") == "chatgpt_codex":
+                        continue
                 if _session_url_matches_endpoint(sess.endpoint_url or "", cand.base_url or ""):
                     ep = cand
                     break
@@ -263,7 +307,7 @@ def setup_chat_routes(
             sess = session_manager.get_session(session)
         except KeyError:
             raise HTTPException(404, f"Session '{session}' not found")
-        owner = get_current_user(request)
+        owner = effective_user(request)
         if _clear_orphaned_session_endpoint(sess, owner=owner):
             raise HTTPException(400, "Selected model endpoint was removed. Pick another model in Settings.")
 
@@ -301,7 +345,7 @@ def setup_chat_routes(
         # Research injection
         if use_research:
             try:
-                _r_ep, _r_model, _r_headers = _resolve_research_endpoint(sess)
+                _r_ep, _r_model, _r_headers = _resolve_research_endpoint(sess, owner=ctx.user)
                 research_ctx = await research_handler.call_research_service(
                     message, _r_ep, _r_model, llm_headers=_r_headers
                 )
@@ -414,7 +458,7 @@ def setup_chat_routes(
             # but BEFORE loading. Prevents cross-user session hijack.
             _verify_session_owner(request, session)
             sess = session_manager.get_session(session)
-            owner = get_current_user(request)
+            owner = effective_user(request)
             if _clear_orphaned_session_endpoint(sess, owner=owner):
                 raise HTTPException(400, "Selected model endpoint was removed. Pick another model in Settings.")
             # Issue #587: picker shows a model from the endpoint cache but
@@ -445,7 +489,7 @@ def setup_chat_routes(
         _enforce_chat_privileges(request, sess)
 
         # Ensure session has auth headers
-        resolve_session_auth(sess, session, owner=get_current_user(request))
+        resolve_session_auth(sess, session, owner=owner)
 
         # Check for research_pending BEFORE mode persist overwrites it
         do_research = str(use_research).lower() == "true"
@@ -649,7 +693,7 @@ def setup_chat_routes(
 
             # Run research as a background task (survives page refresh)
             if do_research and _research_flags["do"]:
-                _r_ep, _r_model, _r_headers = _resolve_research_endpoint(sess)
+                _r_ep, _r_model, _r_headers = _resolve_research_endpoint(sess, owner=ctx.user)
                 _auth_keys = list(_r_headers.keys()) if _r_headers else []
                 logger.info(f"Research endpoint resolved: model={_r_model}, endpoint={_r_ep}, auth_keys={_auth_keys}, sess_headers_keys={list(sess.headers.keys()) if isinstance(sess.headers, dict) else type(sess.headers)}")
 
@@ -1131,7 +1175,7 @@ def setup_chat_routes(
         if not q or not q.strip():
             return []
 
-        _user = get_current_user(request)
+        _user = effective_user(request)
         query_term = q.strip()
         db = SessionLocal()
         try:
@@ -1195,11 +1239,13 @@ def setup_chat_routes(
             raise HTTPException(400, "session_id, original_text, and instruction are required")
 
         _verify_session_owner(request, session_id)
+        owner = effective_user(request)
 
         try:
             sess = session_manager.get_session(session_id)
         except (KeyError, SessionNotFoundError):
             raise HTTPException(404, "Session not found")
+        _assert_chatgpt_codex_url_visible(sess.endpoint_url, owner)
 
         messages = [
             {"role": "system", "content": (
