@@ -809,8 +809,50 @@ def _configured_cached_model_ids(endpoint_url: str) -> List[str]:
     return []
 
 
+def _cached_chatgpt_codex_model_ids(url: str) -> List[str]:
+    """Return cached model IDs for an internal ChatGPT/Codex endpoint URL."""
+    try:
+        from core.database import ModelEndpoint, SessionLocal
+        from services.chatgpt_codex import (
+            PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+            endpoint_id_from_internal_url,
+        )
+
+        endpoint_id = endpoint_id_from_internal_url(url)
+        if not endpoint_id:
+            return []
+        db = SessionLocal()
+        try:
+            ep = (
+                db.query(ModelEndpoint)
+                .filter(
+                    ModelEndpoint.id == endpoint_id,
+                    ModelEndpoint.provider_type == CHATGPT_CODEX_PROVIDER_TYPE,
+                    ModelEndpoint.is_enabled == True,
+                )
+                .first()
+            )
+            if not ep or not getattr(ep, "cached_models", None):
+                return []
+            models = json.loads(ep.cached_models)
+            return [str(model) for model in models] if isinstance(models, list) else []
+        finally:
+            db.close()
+    except Exception:
+        return []
+
+
 def list_model_ids(base_chat_url: str, timeout: int = LLMConfig.DEFAULT_TIMEOUT, headers: Optional[Dict] = None) -> List[str]:
     """List available model IDs from an endpoint."""
+    try:
+        from services.chatgpt_codex import is_internal_url as _is_chatgpt_codex_url
+        if _is_chatgpt_codex_url(base_chat_url):
+            return _cached_chatgpt_codex_model_ids(base_chat_url)
+    except HTTPException:
+        raise
+    except Exception:
+        if str(base_chat_url or "").startswith("odysseus://chatgpt-codex/"):
+            return []
     cached = _configured_cached_model_ids(base_chat_url)
     if cached:
         return cached
@@ -865,6 +907,20 @@ def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LL
              max_tokens: int = LLMConfig.DEFAULT_MAX_TOKENS, headers: Optional[Dict] = None, 
              timeout: int = LLMConfig.DEFAULT_TIMEOUT, prompt_type: Optional[str] = None) -> str:
     """Synchronous LLM call with optional prompt type enhancement."""
+    from services.chatgpt_codex import is_internal_url as _is_chatgpt_codex_url
+    if _is_chatgpt_codex_url(url):
+        from services.chatgpt_codex import chatgpt_codex_llm_call_sync
+        return chatgpt_codex_llm_call_sync(
+            url,
+            model,
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            headers=headers,
+            timeout=timeout,
+            prompt_type=prompt_type,
+        )
+
     h = _provider_headers(_detect_provider(url))
     # Tolerate headers that arrive as a JSON string (some sessions stored them
     # double-encoded) — otherwise h.update() throws "dictionary update sequence
@@ -1020,6 +1076,20 @@ async def llm_call_async(
     prompt_type: Optional[str] = None
 ) -> str:
     """Asynchronous LLM call using httpx with connection pooling, timeout, retry logic, and performance logging."""
+    from services.chatgpt_codex import is_internal_url as _is_chatgpt_codex_url
+    if _is_chatgpt_codex_url(url):
+        from services.chatgpt_codex import chatgpt_codex_llm_call
+        return await chatgpt_codex_llm_call(
+            url,
+            model,
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            headers=headers,
+            timeout=timeout,
+            prompt_type=prompt_type,
+        )
+
     provider = _detect_provider(url)
     messages_copy = _sanitize_llm_messages(messages)
 
@@ -1129,6 +1199,23 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
       - event: error                       — errors
       - data: [DONE]                       — end of stream
     """
+    from services.chatgpt_codex import is_internal_url as _is_chatgpt_codex_url
+    if _is_chatgpt_codex_url(url):
+        from services.chatgpt_codex import stream_chatgpt_codex_llm
+        async for chunk in stream_chatgpt_codex_llm(
+            url,
+            model,
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            headers=headers,
+            timeout=timeout,
+            prompt_type=prompt_type,
+            tools=tools,
+        ):
+            yield chunk
+        return
+
     provider = _detect_provider(url)
     messages_copy = _sanitize_llm_messages(messages)
 

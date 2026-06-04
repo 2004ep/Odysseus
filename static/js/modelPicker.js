@@ -29,18 +29,66 @@ function _saveList(key, list) {
   try { localStorage.setItem(key, JSON.stringify(list)); } catch { /* quota / private mode */ }
 }
 function _loadRecent() { return _loadList(RECENT_KEY); }
-function _pushRecent(mid) {
-  if (!mid) return;
-  const next = _loadRecent().filter(x => x !== mid);
-  next.unshift(mid);
+function _modelKey(m) {
+  if (!m) return '';
+  return `${m.mid || ''}::${m.endpointId || m.url || ''}`;
+}
+function _storedModelKey(value) {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  return value.key || `${value.mid || ''}::${value.endpointId || value.url || ''}`;
+}
+function _modelRef(m) {
+  return { key: _modelKey(m), mid: m.mid, endpointId: m.endpointId || '', url: m.url || '' };
+}
+function _normalizeStoredModels(list, byId) {
+  let changed = false;
+  const next = [];
+  const seen = new Set();
+  const explicitMids = new Set(
+    (list || [])
+      .filter(value => value && typeof value !== 'string')
+      .map(value => value.mid)
+      .filter(Boolean)
+  );
+  (list || []).forEach(value => {
+    let normalized = value;
+    if (typeof value === 'string') {
+      if (explicitMids.has(value)) {
+        changed = true;
+        return;
+      }
+      const m = byId.get(value);
+      if (m) {
+        changed = true;
+        normalized = _modelRef(m);
+      }
+    }
+    const key = _storedModelKey(normalized);
+    if (!key || seen.has(key)) {
+      changed = true;
+      return;
+    }
+    seen.add(key);
+    next.push(normalized);
+  });
+  return { list: next, changed };
+}
+function _pushRecent(modelRef) {
+  const key = _storedModelKey(modelRef);
+  if (!key) return;
+  const next = _loadRecent().filter(x => _storedModelKey(x) !== key && !(typeof x === 'string' && x === modelRef.mid));
+  next.unshift(modelRef);
   _saveList(RECENT_KEY, next.slice(0, RECENT_MAX));
 }
 function _loadFavorites() { return _loadList(FAVORITES_KEY); }
-function _toggleFavorite(mid) {
+function _toggleFavorite(modelRef) {
+  const key = _storedModelKey(modelRef);
+  if (!key) return false;
   const favs = _loadFavorites();
-  const i = favs.indexOf(mid);
+  const i = favs.findIndex(x => _storedModelKey(x) === key);
   if (i >= 0) favs.splice(i, 1);
-  else favs.push(mid);
+  else favs.push(modelRef);
   _saveList(FAVORITES_KEY, favs);
   // Keep the sidebar Models section (same key) in sync if it's mounted.
   try {
@@ -186,9 +234,10 @@ function _initModelPickerDropdown() {
       const probeResult = item.endpoint_id ? _localProbe[item.endpoint_id] : null;
       const isLocalDead = !!(probeResult && probeResult.alive === false);
       allModels.forEach((mid, i) => {
-        // Deduplicate by model ID — prefer DB endpoints over env-discovered
-        if (seen.has(mid)) return;
-        seen.add(mid);
+        // Deduplicate by model plus endpoint identity.
+        const key = `${mid}::${item.endpoint_id || item.url || ''}`;
+        if (seen.has(key)) return;
+        seen.add(key);
         result.push({
           mid,
           display: (allDisplay[i] || mid).split('/').pop(),
@@ -273,12 +322,21 @@ function _initModelPickerDropdown() {
 
     if (!hasAnyModel) return; // collapsed empty list — nothing to render
 
-    // Unique lookup so Recent/Favorites (stored as bare model IDs) can be
-    // resolved back to full model objects; drops anything no longer offered.
+    // Resolve endpoint-aware recents/favorites. Bare strings from older
+    // storage still resolve by model id for compatibility.
+    const byKey = new Map();
     const byId = new Map();
-    all.forEach(m => { if (!byId.has(m.mid)) byId.set(m.mid, m); });
+    all.forEach(m => {
+      byKey.set(_modelKey(m), m);
+      if (!byId.has(m.mid)) byId.set(m.mid, m);
+    });
+    const _resolveStoredModel = (value) => byKey.get(_storedModelKey(value)) || (typeof value === 'string' ? byId.get(value) : null);
 
-    const favs = _loadFavorites();
+    const normalizedRecent = _normalizeStoredModels(_loadRecent(), byId);
+    if (normalizedRecent.changed) _saveList(RECENT_KEY, normalizedRecent.list.slice(0, RECENT_MAX));
+    const normalizedFavs = _normalizeStoredModels(_loadFavorites(), byId);
+    if (normalizedFavs.changed) _saveList(FAVORITES_KEY, normalizedFavs.list);
+    const favs = normalizedFavs.list;
 
     function _addSection(label) {
       const el = document.createElement('div');
@@ -329,7 +387,9 @@ function _initModelPickerDropdown() {
       // Inline favorite dot — toggles favorite, never picks the model.
       const favDot = document.createElement('button');
       favDot.type = 'button';
-      favDot.className = 'mp-fav-dot' + (favs.includes(m.mid) ? ' active' : '');
+      const favKey = _modelKey(m);
+      const isFav = () => favs.some(x => _storedModelKey(x) === favKey);
+      favDot.className = 'mp-fav-dot' + (isFav() ? ' active' : '');
       favDot.textContent = '●';
       const _setFavState = (on) => {
         favDot.classList.toggle('active', on);
@@ -337,17 +397,18 @@ function _initModelPickerDropdown() {
         favDot.setAttribute('aria-label', on ? 'Remove from favorites' : 'Add to favorites');
         favDot.setAttribute('aria-pressed', on ? 'true' : 'false');
       };
-      _setFavState(favs.includes(m.mid));
+      _setFavState(isFav());
       favDot.addEventListener('click', (e) => {
         e.stopPropagation();
-        const nowFav = _toggleFavorite(m.mid);
+        const favRef = { key: favKey, mid: m.mid, endpointId: m.endpointId || '', url: m.url || '' };
+        const nowFav = _toggleFavorite(favRef);
         _setFavState(nowFav);
         favDot.classList.remove('pulse');
         void favDot.offsetWidth;
         favDot.classList.add('pulse');
         // Keep our in-memory copy aligned so a follow-up re-render is correct.
-        const idx = favs.indexOf(m.mid);
-        if (nowFav && idx < 0) favs.push(m.mid);
+        const idx = favs.findIndex(x => _storedModelKey(x) === favKey);
+        if (nowFav && idx < 0) favs.push(favRef);
         else if (!nowFav && idx >= 0) favs.splice(idx, 1);
         if (uiModule && uiModule.showToast) uiModule.showToast(nowFav ? 'Favorited' : 'Unfavorited');
         // In browse mode the Favorites section membership changed — rebuild
@@ -379,31 +440,31 @@ function _initModelPickerDropdown() {
 
     // ── Browse mode: Recent (auto) + Favorites (manual). No flat "All" dump. ──
     const shown = new Set();
-    const recentModels = _loadRecent()
-      .map(id => byId.get(id))
+    const recentModels = normalizedRecent.list
+      .map(_resolveStoredModel)
       .filter(Boolean)
       .slice(0, RECENT_MAX);
-    const favModels = favs.map(id => byId.get(id)).filter(Boolean);
+    const favModels = favs.map(_resolveStoredModel).filter(Boolean);
 
     if (recentModels.length) {
       _addSection('Recent');
-      recentModels.forEach(m => { shown.add(m.mid); _addRow(m); });
+      recentModels.forEach(m => { shown.add(_modelKey(m)); _addRow(m); });
     }
     if (favModels.length) {
       _addSection('Favorites');
-      favModels.forEach(m => { shown.add(m.mid); _addRow(m); });
+      favModels.forEach(m => { shown.add(_modelKey(m)); _addRow(m); });
     }
 
     // Small catalogs: still list everything so users aren't forced to search.
     if (all.length <= BROWSE_ALL_LIMIT) {
-      const rest = all.filter(m => !shown.has(m.mid));
+      const rest = all.filter(m => !shown.has(_modelKey(m)));
       if (rest.length) {
         if (shown.size) _addSection('All models');
         rest.forEach(_addRow);
       }
     } else {
       // Large catalog: show provider groups with collapsible sections.
-      const rest = all.filter(m => !shown.has(m.mid));
+      const rest = all.filter(m => !shown.has(_modelKey(m)));
       const groups = new Map();
       rest.forEach(m => {
         const slug = _providerSlug(m.mid);
@@ -458,7 +519,9 @@ function _initModelPickerDropdown() {
 
     // Remember this pick so it surfaces under "Recent" next time the picker
     // opens — the whole point of quick-switch.
-    if (m && m.mid) _pushRecent(m.mid);
+    if (m && m.mid) {
+      _pushRecent(_modelRef(m));
+    }
 
     // Broadcast immediately so listeners (e.g. the tour) can advance without
     // waiting for the async session-create/PATCH that follows.
@@ -496,7 +559,7 @@ function _initModelPickerDropdown() {
         }
         const sessions = _deps.getSessions();
         const s = sessions.find(x => x.id === currentSessionId);
-        if (s) { s.model = m.mid; s.endpoint_url = m.url; }
+        if (s) { s.model = m.mid; s.endpoint_url = m.url; s.endpoint_id = m.endpointId || ''; }
         // Header stays as session name — model info shown in picker only
       } catch (e) {
         uiModule.showError('Failed to set model: ' + e);
@@ -626,7 +689,9 @@ export function updateModelPicker() {
   const _pendingChat = _deps.getPendingChat();
   const s = sessions.find(x => x.id === currentSessionId);
   let modelId = null;
+  let hadSessionModel = false;
   if (s && s.model) {
+    hadSessionModel = true;
     modelId = s.model;
     if (!_modelExists(modelId, s.endpoint_url || '')) {
       modelId = null;
@@ -663,7 +728,7 @@ export function updateModelPicker() {
       }
     }
   }
-  if (!modelId && !_autoSelectingDefault && window.modelsModule && window.modelsModule.getCachedItems) {
+  if (!modelId && !hadSessionModel && !_autoSelectingDefault && window.modelsModule && window.modelsModule.getCachedItems) {
     const items = window.modelsModule.getCachedItems();
     const first = items.find(item => !item.offline && ((item.models || []).length || (item.models_extra || []).length));
     if (first) {
@@ -672,7 +737,7 @@ export function updateModelPicker() {
       if (!currentSessionId) {
         _deps.setPendingChat({ url: first.url, modelId, endpointId: first.endpoint_id });
       } else {
-        if (s) { s.model = modelId; s.endpoint_url = first.url; }
+        if (s) { s.model = modelId; s.endpoint_url = first.url; s.endpoint_id = first.endpoint_id || ''; }
         _autoSelectingDefault = true;
         const fd = new FormData();
         fd.append('model', modelId);

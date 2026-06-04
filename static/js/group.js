@@ -21,6 +21,20 @@ let _roundRobinIdx = 0;
 let _parentSessionId = null;
 const GROUP_STATE_KEY = 'odysseus-group-state';
 
+function _modelKey(m) {
+  if (!m) return '';
+  return `${m.mid || ''}::${m.endpointId || m.url || ''}`;
+}
+
+const ICON_PAR = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>';
+const ICON_SEQ = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="8" y1="6" x2="20" y2="6"/><line x1="8" y1="12" x2="20" y2="12"/><line x1="8" y1="18" x2="20" y2="18"/><circle cx="4" cy="6" r="1.5" fill="currentColor"/><circle cx="4" cy="12" r="1.5" fill="currentColor"/><circle cx="4" cy="18" r="1.5" fill="currentColor"/></svg>';
+
+function _renderModeButton(modeBtn) {
+  if (!modeBtn) return;
+  modeBtn.classList.toggle('active', _mode === 'parallel');
+  modeBtn.innerHTML = (_mode === 'parallel' ? ICON_PAR : ICON_SEQ) + '<span class="compare-toggle-label">' + (_mode === 'parallel' ? 'Parallel' : 'Sequential') + '</span>';
+}
+
 export function init(apiBase) {
   API_BASE = apiBase;
   // Initialize Group tab inside Characters modal
@@ -51,8 +65,9 @@ function _initGroupTab() {
     items.forEach(item => {
       if (item.offline) return;
       (item.models || []).concat(item.models_extra || []).forEach((mid, i) => {
-        if (seen.has(mid)) return;
-        seen.add(mid);
+        const key = `${mid}::${item.endpoint_id || item.url || ''}`;
+        if (seen.has(key)) return;
+        seen.add(key);
         const display = ((item.models_display || []).concat(item.models_extra_display || []))[i] || mid;
         result.push({ mid, display: display.split('/').pop(), url: item.url, endpointId: item.endpoint_id });
       });
@@ -97,14 +112,14 @@ function _initGroupTab() {
     modelSel.className = 'preset-input';
     modelSel.style.cssText = 'font-size:11px;flex:1;height:26px;';
     modelSel.innerHTML = '<option value="">Model…</option>' +
-      models.map(m => '<option value="' + m.mid + '">' + uiModule.esc(m.display) + '</option>').join('');
+      models.map(m => '<option value="' + uiModule.esc(_modelKey(m)) + '">' + uiModule.esc(m.display) + '</option>').join('');
 
     // Auto-add when model is selected
     modelSel.addEventListener('change', () => {
       if (!modelSel.value) return;
       if (_groupParticipants.length >= 8) { uiModule.showToast('Max 8'); return; }
       const entry = { character: null, model: null };
-      entry.model = models.find(m => m.mid === modelSel.value) || null;
+      entry.model = models.find(m => _modelKey(m) === modelSel.value) || null;
       if (charSel.value) entry.character = characters.find(c => c.id === charSel.value) || null;
       _groupParticipants.push(entry);
       picker.remove();
@@ -120,10 +135,10 @@ function _initGroupTab() {
   if (modeBtn) {
     const ICON_PAR = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>';
     const ICON_SEQ = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="8" y1="6" x2="20" y2="6"/><line x1="8" y1="12" x2="20" y2="12"/><line x1="8" y1="18" x2="20" y2="18"/><circle cx="4" cy="6" r="1.5" fill="currentColor"/><circle cx="4" cy="12" r="1.5" fill="currentColor"/><circle cx="4" cy="18" r="1.5" fill="currentColor"/></svg>';
+    _renderModeButton(modeBtn);
     modeBtn.addEventListener('click', () => {
       _mode = _mode === 'parallel' ? 'round-robin' : 'parallel';
-      modeBtn.classList.toggle('active', _mode === 'parallel');
-      modeBtn.innerHTML = (_mode === 'parallel' ? ICON_PAR : ICON_SEQ) + '<span class="compare-toggle-label">' + (_mode === 'parallel' ? 'Parallel' : 'Sequential') + '</span>';
+      _renderModeButton(modeBtn);
     });
   }
 
@@ -135,7 +150,7 @@ function _initGroupTab() {
     const _defaultModel = (window.sessionModule && window.sessionModule.getSessions) ?
       (() => {
         const s = window.sessionModule.getSessions().find(x => x.id === window.sessionModule.getCurrentSessionId());
-        if (s) return { mid: s.model, display: s.model.split('/').pop(), url: s.endpoint_url, endpointId: '' };
+        if (s) return { mid: s.model, display: s.model.split('/').pop(), url: s.endpoint_url, endpointId: s.endpoint_id || '' };
         return null;
       })() : null;
 
@@ -170,6 +185,7 @@ function _initGroupTab() {
         mode: _mode,
         participants: picked.map(p => ({
           modelId: p.mid,
+          endpointId: p.endpointId || '',
           modelDisplay: p.display,
           characterId: p.character?.characterId || null,
           characterName: p.character?.characterName || null,
@@ -179,8 +195,9 @@ function _initGroupTab() {
         const existing = await fetch(API_BASE + '/api/presets/groups', { credentials: 'same-origin' }).then(r => r.json());
         const groups = existing.groups || [];
         // Don't duplicate if same participants
-        const sig = presetData.participants.map(p => p.modelId + ':' + (p.characterId || '')).sort().join(',');
-        const exists = groups.some(g => (g.participants || []).map(p => p.modelId + ':' + (p.characterId || '')).sort().join(',') === sig);
+        const _participantSig = (p) => (p.endpointId || '') + ':' + p.modelId + ':' + (p.characterId || '');
+        const sig = presetData.participants.map(_participantSig).sort().join(',');
+        const exists = groups.some(g => (g.participants || []).map(_participantSig).sort().join(',') === sig);
         if (!exists) {
           groups.push(presetData);
           await fetch(API_BASE + '/api/presets/groups', {
@@ -247,7 +264,9 @@ function _initGroupTab() {
           const [models, chars] = await Promise.all([_getModels(), _getCharacterList()]);
           _groupParticipants.length = 0;
           (g.participants || []).forEach(p => {
-            const model = models.find(m => m.mid === p.modelId) || models[0];
+            const model = p.endpointId
+              ? models.find(m => m.mid === p.modelId && String(m.endpointId || '') === String(p.endpointId))
+              : (models.find(m => m.mid === p.modelId) || models[0]);
             const entry = { model: model || null, character: null };
             if (p.characterId) {
               entry.character = chars.find(c => c.id === p.characterId) || null;
@@ -255,6 +274,7 @@ function _initGroupTab() {
             if (entry.model) _groupParticipants.push(entry);
           });
           _mode = g.mode || 'parallel';
+          _renderModeButton(modeBtn);
           _render();
         });
         // Long-press / right-click to delete
@@ -406,8 +426,9 @@ export async function showModelPicker() {
       items.forEach(item => {
         if (item.offline) return;
         (item.models || []).concat(item.models_extra || []).forEach((mid, i) => {
-          if (seen.has(mid)) return;
-          seen.add(mid);
+          const key = `${mid}::${item.endpoint_id || item.url || ''}`;
+          if (seen.has(key)) return;
+          seen.add(key);
           const display = ((item.models_display || []).concat(item.models_extra_display || []))[i] || mid;
           result.push({ mid, display: display.split('/').pop(), url: item.url, endpointId: item.endpoint_id, epName: item.endpoint_name || '' });
         });
@@ -424,10 +445,11 @@ export async function showModelPicker() {
         if (q && !m.mid.toLowerCase().includes(q) && !m.display.toLowerCase().includes(q) && !m.epName.toLowerCase().includes(q)) return;
         const row = document.createElement('div');
         row.className = 'memory-item';
-        row.style.cssText = 'padding:6px 8px;cursor:pointer;' + (selected.has(m.mid) ? 'background:color-mix(in srgb, var(--accent, var(--red)) 12%, transparent);' : '');
+        const key = _modelKey(m);
+        row.style.cssText = 'padding:6px 8px;cursor:pointer;' + (selected.has(key) ? 'background:color-mix(in srgb, var(--accent, var(--red)) 12%, transparent);' : '');
         const logo = providerLogo(m.mid);
         row.innerHTML = `
-          <input type="checkbox" ${selected.has(m.mid) ? 'checked' : ''} style="margin-right:6px;">
+          <input type="checkbox" ${selected.has(key) ? 'checked' : ''} style="margin-right:6px;">
           ${logo ? '<span style="opacity:0.5;margin-right:4px;">' + logo + '</span>' : ''}
           <span style="flex:1;font-size:12px;">${uiModule.esc(m.display)}</span>
           <span style="font-size:10px;opacity:0.3;">${uiModule.esc(m.epName)}</span>
@@ -441,13 +463,13 @@ export async function showModelPicker() {
         row.querySelector('input').addEventListener('change', (e) => {
           if (e.target.checked) {
             if (selected.size >= 8) { e.target.checked = false; uiModule.showToast('Max 8 models'); return; }
-            selected.add(m.mid);
+            selected.add(key);
           } else {
-            selected.delete(m.mid);
+            selected.delete(key);
           }
           document.getElementById('group-selected-count').textContent = selected.size + ' selected';
           document.getElementById('group-start-btn').disabled = selected.size < 2;
-          row.style.background = selected.has(m.mid) ? 'color-mix(in srgb, var(--accent, var(--red)) 12%, transparent)' : '';
+          row.style.background = selected.has(key) ? 'color-mix(in srgb, var(--accent, var(--red)) 12%, transparent)' : '';
         });
         list.appendChild(row);
       });
@@ -464,7 +486,7 @@ export async function showModelPicker() {
     // Start button
     document.getElementById('group-start-btn').addEventListener('click', async () => {
       const all = await getAllModels();
-      const picked = all.filter(m => selected.has(m.mid));
+      const picked = all.filter(m => selected.has(_modelKey(m)));
 
       // Step 2: Character assignment
       body.innerHTML = '';
@@ -475,7 +497,7 @@ export async function showModelPicker() {
 
       // Build character options
       const characters = await _getCharacterList();
-      const assignments = {}; // mid -> {characterId, characterName, characterPrompt}
+      const assignments = {}; // model+endpoint key -> {characterId, characterName, characterPrompt}
 
       for (const m of picked) {
         const row = document.createElement('div');
@@ -493,11 +515,12 @@ export async function showModelPicker() {
         });
         sel.innerHTML = optsHtml;
         sel.addEventListener('change', () => {
+          const key = _modelKey(m);
           if (sel.value) {
             const ch = characters.find(c => c.id === sel.value);
-            assignments[m.mid] = { characterId: ch.id, characterName: ch.name, characterPrompt: ch.prompt };
+            assignments[key] = { characterId: ch.id, characterName: ch.name, characterPrompt: ch.prompt };
           } else {
-            delete assignments[m.mid];
+            delete assignments[key];
           }
         });
         row.appendChild(sel);
@@ -512,8 +535,9 @@ export async function showModelPicker() {
       goBtn.addEventListener('click', () => {
         // Attach character info to picked models
         picked.forEach(m => {
-          if (assignments[m.mid]) {
-            m.character = assignments[m.mid];
+          const key = _modelKey(m);
+          if (assignments[key]) {
+            m.character = assignments[key];
           }
         });
         overlay.remove();
@@ -584,7 +608,7 @@ export async function startGroup(models, parentSessionId) {
       // Inject group chat system prompt — use character if assigned
       const displayName = m.character ? m.character.characterName : m.display;
       m._groupName = displayName; // store for bubble labels
-      const otherNames = models.filter(x => x.mid !== m.mid).map(x =>
+      const otherNames = models.filter(x => _modelKey(x) !== _modelKey(m)).map(x =>
         x.character ? x.character.characterName : x.display
       ).join(', ');
 

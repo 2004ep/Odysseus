@@ -274,6 +274,38 @@ class TaskScheduler:
         except Exception:
             logger.debug("Task progress update failed", exc_info=True)
 
+    def _endpoint_url_visible_to_owner(self, db, endpoint_url: str | None, owner: str | None) -> bool:
+        try:
+            from core.database import ModelEndpoint
+            from services.chatgpt_codex import (
+                PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+                endpoint_id_from_internal_url,
+                endpoint_visible_to_owner,
+                is_internal_url,
+            )
+        except Exception:
+            return not str(endpoint_url or "").startswith("odysseus://chatgpt-codex/")
+        if not is_internal_url(endpoint_url):
+            return True
+        endpoint_id = endpoint_id_from_internal_url(endpoint_url)
+        if not endpoint_id:
+            return False
+        try:
+            ep = db.query(ModelEndpoint).filter(
+                ModelEndpoint.id == endpoint_id,
+                ModelEndpoint.provider_type == CHATGPT_CODEX_PROVIDER_TYPE,
+                ModelEndpoint.is_enabled == True,
+            ).first()
+            return bool(ep and endpoint_visible_to_owner(ep, owner or ""))
+        except Exception:
+            return False
+
+    def _require_endpoint_url_visible_to_owner(self, db, endpoint_url: str | None, owner: str | None) -> str:
+        endpoint_url = endpoint_url or ""
+        if not self._endpoint_url_visible_to_owner(db, endpoint_url, owner):
+            raise RuntimeError("Task endpoint is not available to this owner")
+        return endpoint_url
+
     def _mark_run_aborted(self, task_id: str, run_id: str | None = None, message: str = "Stopped by user") -> bool:
         """Mark an active run as aborted. Used by stop/cancel paths."""
         try:
@@ -710,6 +742,7 @@ class TaskScheduler:
             # previous llm/research run's model. The executors set it once the
             # model is resolved.
             self._last_run_model = None
+            self._last_run_endpoint_url = None
             try:
                 if task_type == "action":
                     result, success = await self._execute_action(task, run_id=run_id)
@@ -729,6 +762,8 @@ class TaskScheduler:
                 # Record which model actually ran (resolved inside the executor).
                 if getattr(self, "_last_run_model", None):
                     run.model = self._last_run_model
+                if getattr(self, "_last_run_endpoint_url", None):
+                    run.endpoint_url = self._last_run_endpoint_url
                 if run.status == "success":
                     await self._deliver_task_result(task, result, db, model=getattr(self, "_last_run_model", None))
             except TaskDeferred as defer:
@@ -1290,10 +1325,12 @@ class TaskScheduler:
             endpoint_url, model = self._resolve_defaults(db, task.owner)
         if not endpoint_url or not model:
             raise RuntimeError("No model/endpoint configured")
+        endpoint_url = self._require_endpoint_url_visible_to_owner(db, endpoint_url, task.owner)
         # Record the resolved model so _execute_task_locked can persist it on
         # the run (tasks rarely pin a model, so this is the only record of
         # which model actually produced the output).
         self._last_run_model = model
+        self._last_run_endpoint_url = endpoint_url
 
         # Ensure a session exists for output
         session_id = task.session_id
@@ -1572,8 +1609,30 @@ class TaskScheduler:
             from src.endpoint_resolver import normalize_base, build_headers
             db2 = SessionLocal()
             try:
-                eps = db2.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True).all()
+                q = db2.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True)
+                if getattr(task, "owner", None):
+                    try:
+                        from src.auth_helpers import owner_filter
+                        q = owner_filter(q, ModelEndpoint, task.owner)
+                    except Exception:
+                        pass
+                eps = q.all()
                 for ep in eps:
+                    try:
+                        from services.chatgpt_codex import (
+                            endpoint_visible_to_owner,
+                            internal_url_for_endpoint,
+                        )
+                        if not endpoint_visible_to_owner(ep, task.owner or ""):
+                            continue
+                        if getattr(ep, "provider_type", "openai_compat") == "chatgpt_codex":
+                            if endpoint_url.rstrip("/") == internal_url_for_endpoint(ep.id).rstrip("/"):
+                                headers = {}
+                                break
+                            continue
+                    except Exception:
+                        if getattr(ep, "provider_type", "openai_compat") == "chatgpt_codex":
+                            continue
                     if normalize_base(ep.base_url) in endpoint_url or endpoint_url in normalize_base(ep.base_url):
                         headers = build_headers(ep.api_key, normalize_base(ep.base_url))
                         break
@@ -1593,7 +1652,7 @@ class TaskScheduler:
         # chat uses but with the utility list (`utility_model_fallbacks`).
         try:
             from src.endpoint_resolver import resolve_utility_fallback_candidates
-            _task_fallbacks = resolve_utility_fallback_candidates()
+            _task_fallbacks = resolve_utility_fallback_candidates(owner=task.owner)
         except Exception:
             _task_fallbacks = []
         async for event_str in stream_agent_loop(
@@ -1636,7 +1695,7 @@ class TaskScheduler:
                 else:
                     grace_context += "No tool results were captured."
                 grace_context += "\n\nSummarize what you accomplished and what's still pending. Be concise."
-                _grace_candidates = [(endpoint_url, model, headers)] + resolve_utility_fallback_candidates()
+                _grace_candidates = [(endpoint_url, model, headers)] + resolve_utility_fallback_candidates(owner=task.owner)
                 full_text = await llm_call_async_with_fallback(
                     _grace_candidates,
                     messages=[
@@ -1673,6 +1732,7 @@ class TaskScheduler:
                     endpoint_url or None,
                     model or None,
                     None,
+                    owner=task.owner,
                 )
                 endpoint_url = ep_url or endpoint_url
                 model = ep_model or model
@@ -1683,8 +1743,10 @@ class TaskScheduler:
             endpoint_url, model = self._resolve_defaults(db, task.owner)
         if not endpoint_url or not model:
             raise RuntimeError("No model/endpoint configured for research")
+        endpoint_url = self._require_endpoint_url_visible_to_owner(db, endpoint_url, task.owner)
         # Record the resolved model for the run record (see _execute_task_locked).
         self._last_run_model = model
+        self._last_run_endpoint_url = endpoint_url
 
         # Resolve headers
         headers = {}
@@ -1692,8 +1754,30 @@ class TaskScheduler:
             from core.database import ModelEndpoint
             from src.endpoint_resolver import normalize_base, build_headers
             db2 = db
-            eps = db2.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True).all()
+            q = db2.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True)
+            if getattr(task, "owner", None):
+                try:
+                    from src.auth_helpers import owner_filter
+                    q = owner_filter(q, ModelEndpoint, task.owner)
+                except Exception:
+                    pass
+            eps = q.all()
             for ep in eps:
+                try:
+                    from services.chatgpt_codex import (
+                        endpoint_visible_to_owner,
+                        internal_url_for_endpoint,
+                    )
+                    if not endpoint_visible_to_owner(ep, task.owner or ""):
+                        continue
+                    if getattr(ep, "provider_type", "openai_compat") == "chatgpt_codex":
+                        if endpoint_url.rstrip("/") == internal_url_for_endpoint(ep.id).rstrip("/"):
+                            headers = {}
+                            break
+                        continue
+                except Exception:
+                    if getattr(ep, "provider_type", "openai_compat") == "chatgpt_codex":
+                        continue
                 if normalize_base(ep.base_url) in endpoint_url or endpoint_url in normalize_base(ep.base_url):
                     headers = build_headers(ep.api_key, normalize_base(ep.base_url))
                     break
@@ -1812,7 +1896,8 @@ class TaskScheduler:
                 *([DbSession.owner == owner] if owner else []),
             ).order_by(DbSession.created_at.desc()).first()
             if recent:
-                return recent.endpoint_url, recent.model
+                if self._endpoint_url_visible_to_owner(db, recent.endpoint_url, owner):
+                    return recent.endpoint_url, recent.model
         except Exception:
             pass
         return None, None

@@ -33,6 +33,7 @@ _ABSENT = object()
 _TEMP_STUBS = ("core.database", "core.models", "src.request_models")
 _saved = {name: sys.modules.get(name, _ABSENT) for name in _TEMP_STUBS}
 _saved["core.session_manager"] = sys.modules.get("core.session_manager", _ABSENT)
+_saved["routes.session_routes"] = sys.modules.get("routes.session_routes", _ABSENT)
 try:
     for _name in _TEMP_STUBS:
         sys.modules[_name] = MagicMock(name=_name)
@@ -112,6 +113,23 @@ def test_unauthenticated_still_403(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         SR._verify_session_owner(_req(api_token=False, current_user=None), "ghost", sm)
     assert exc.value.status_code == 403
+
+
+def test_auth_disabled_allows_ownerless_db_session(monkeypatch):
+    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.setattr(SR, "SessionLocal", _session_local_returning(None))
+
+    SR._verify_session_owner(_req(api_token=False, current_user=None), "sid")
+
+
+def test_auth_disabled_still_blocks_owned_db_session(monkeypatch):
+    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.setattr(SR, "SessionLocal", _session_local_returning("alice"))
+
+    with pytest.raises(HTTPException) as exc:
+        SR._verify_session_owner(_req(api_token=False, current_user=None), "sid")
+
+    assert exc.value.status_code == 404
 
 
 # --- manager layer: delete_session clears memory-only ghosts ---------------

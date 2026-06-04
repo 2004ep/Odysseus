@@ -9,6 +9,7 @@ Covers what the review asked for:
 """
 
 import contextlib
+import importlib.util
 import os
 import sys
 import types
@@ -58,7 +59,13 @@ def _companion_pairing_stubs(monkeypatch):
     monkeypatch.setitem(sys.modules, "core.database", _db)
     for _name, _attrs in {
         "core.auth": {"AuthManager": MagicMock()},
-        "src.endpoint_resolver": {"build_chat_url": (lambda u: u)},
+        "src.endpoint_resolver": {
+            "resolve_endpoint": (lambda *args, **kwargs: ("", "", {})),
+            "build_chat_url": (lambda u: u),
+            "build_models_url": (lambda u: u),
+            "build_headers": (lambda *args, **kwargs: {}),
+            "normalize_base": (lambda u: u),
+        },
     }.items():
         if _name not in sys.modules:
             _mm = types.ModuleType(_name)
@@ -66,7 +73,6 @@ def _companion_pairing_stubs(monkeypatch):
                 setattr(_mm, _k, _v)
             sys.modules[_name] = _mm
         monkeypatch.setitem(sys.modules, _name, sys.modules[_name])
-
 
 from fastapi import HTTPException  # noqa: E402
 

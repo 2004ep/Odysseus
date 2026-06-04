@@ -39,8 +39,40 @@ def _select_api_chat_fallback_endpoint(db, token_owner: Optional[str]):
     query = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True)  # noqa: E712
     if token_owner:
         query = owner_filter(query, ModelEndpoint, token_owner)
-        return query.order_by(ModelEndpoint.owner.desc(), ModelEndpoint.created_at).first()
-    return query.filter(ModelEndpoint.owner == None).order_by(ModelEndpoint.created_at).first()  # noqa: E711
+        try:
+            query = query.order_by(ModelEndpoint.owner.desc(), ModelEndpoint.created_at)
+        except AttributeError:
+            pass
+    else:
+        query = query.filter(ModelEndpoint.owner == None)  # noqa: E711
+        try:
+            query = query.order_by(ModelEndpoint.created_at)
+        except AttributeError:
+            pass
+    candidates = query.all()
+    try:
+        from services.chatgpt_codex import endpoint_visible_to_owner
+        for ep in candidates:
+            if endpoint_visible_to_owner(ep, token_owner or ""):
+                return ep
+        return None
+    except Exception:
+        for ep in candidates:
+            if getattr(ep, "provider_type", "openai_compat") != "chatgpt_codex":
+                return ep
+        return None
+
+
+def _cached_endpoint_model_ids(ep) -> list[str]:
+    try:
+        import json as _json
+        models = _json.loads(getattr(ep, "cached_models", None) or "[]")
+        return [str(model) for model in models] if isinstance(models, list) else []
+    except Exception:
+        return []
+
+
+_first_enabled_endpoint = _select_api_chat_fallback_endpoint
 
 
 def _caller_owns_session(sess_owner, caller) -> bool:
@@ -292,6 +324,15 @@ def setup_webhook_routes(
                     "Could not auto-detect provider. Pass base_url (e.g. 'https://api.deepseek.com/v1') "
                     "or provider ('deepseek', 'openai', 'groq', etc.)")
             base_url = normalize_base(base_url)
+            try:
+                from services.chatgpt_codex import is_internal_url as _is_chatgpt_codex_internal_url
+                if _is_chatgpt_codex_internal_url(base_url):
+                    raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+            except HTTPException:
+                raise
+            except Exception:
+                if str(base_url or "").startswith("odysseus://chatgpt-codex/"):
+                    raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
             endpoint_url = build_chat_url(base_url)
 
             if not session_manager:
@@ -319,28 +360,40 @@ def setup_webhook_routes(
                     "No session, api_key, or configured endpoints. "
                     "Pass api_key + model, or configure an endpoint in Admin.")
 
-            base_url = normalize_base(ep.base_url)
-            endpoint_url = build_chat_url(base_url)
+            provider_type = getattr(ep, "provider_type", "openai_compat") or "openai_compat"
+            if provider_type == "chatgpt_codex":
+                from services.chatgpt_codex import internal_url_for_endpoint
+                base_url = internal_url_for_endpoint(ep.id)
+                endpoint_url = base_url
+            else:
+                base_url = normalize_base(ep.base_url)
+                endpoint_url = build_chat_url(base_url)
             model = body.model or "auto"
-            api_key = ep.api_key
+            api_key = None if provider_type == "chatgpt_codex" else ep.api_key
 
             if model == "auto":
-                try:
-                    async with httpx.AsyncClient(timeout=5) as client:
-                        models_url = build_models_url(base_url)
-                        hdrs = build_headers(api_key, base_url)
-                        resp = await client.get(models_url, headers=hdrs)
-                        resp.raise_for_status()
-                        data = resp.json()
-                        ids = [m.get("id") for m in (data.get("data") or []) if m.get("id")]
-                        if not ids:
-                            ids = [
-                                m.get("name") or m.get("model")
-                                for m in (data.get("models") or [])
-                                if m.get("name") or m.get("model")
-                            ]
-                        model = ids[0] if ids else "auto"
-                except Exception:
+                if provider_type == "chatgpt_codex":
+                    ids = _cached_endpoint_model_ids(ep)
+                    model = ids[0] if ids else "auto"
+                else:
+                    try:
+                        async with httpx.AsyncClient(timeout=5) as client:
+                            models_url = build_models_url(base_url)
+                            hdrs = build_headers(api_key, base_url)
+                            resp = await client.get(models_url, headers=hdrs)
+                            resp.raise_for_status()
+                            data = resp.json()
+                            ids = [m.get("id") for m in (data.get("data") or []) if m.get("id")]
+                            if not ids:
+                                ids = [
+                                    m.get("name") or m.get("model")
+                                    for m in (data.get("models") or [])
+                                    if m.get("name") or m.get("model")
+                                ]
+                            model = ids[0] if ids else "auto"
+                    except Exception:
+                        raise HTTPException(500, "Could not discover models from endpoint")
+                if model == "auto":
                     raise HTTPException(500, "Could not discover models from endpoint")
 
             if not session_manager:

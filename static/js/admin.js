@@ -12,6 +12,7 @@ let modalEl = null;
 // the endpoints list can flash a glow on that row. Cleared once the
 // animation fires.
 let _recentlyAddedEpId = null;
+let _refreshChatgptCodexStatus = null;
 
 function el(id) { return document.getElementById(id); }
 function esc(s) { return uiModule.esc(s); }
@@ -302,6 +303,7 @@ function _isLocalEndpoint(url) {
   if (!url) return false;
   try {
     const u = new URL(url);
+    if (u.protocol.toLowerCase() === 'odysseus:') return false;
     const h = u.hostname.toLowerCase();
     if (h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0') return true;
     if (h.endsWith('.local')) return true;
@@ -319,10 +321,13 @@ function _isLocalEndpoint(url) {
 }
 
 async function _refreshAfterEndpointChange(deletedEndpointId) {
+  const deletedEndpointIds = Array.isArray(deletedEndpointId)
+    ? deletedEndpointId.map(id => String(id || '')).filter(Boolean)
+    : (deletedEndpointId ? [String(deletedEndpointId)] : []);
   try {
     const sm = window.sessionModule;
     const pending = sm && sm.getPendingChat ? sm.getPendingChat() : null;
-    if (deletedEndpointId && pending && String(pending.endpointId || '') === String(deletedEndpointId)) {
+    if (deletedEndpointIds.length && pending && deletedEndpointIds.includes(String(pending.endpointId || ''))) {
       if (sm.setPendingChat) sm.setPendingChat(null);
     }
   } catch (_) {}
@@ -333,7 +338,10 @@ async function _refreshAfterEndpointChange(deletedEndpointId) {
   } catch (_) {}
   try {
     window.dispatchEvent(new CustomEvent('ge:model-endpoints-updated', {
-      detail: { deletedEndpointId: deletedEndpointId || null }
+      detail: {
+        deletedEndpointId: deletedEndpointIds[0] || null,
+        deletedEndpointIds
+      }
     }));
   } catch (_) {}
   try {
@@ -363,6 +371,230 @@ async function _selectAddedModelInChat(endpoint) {
   } catch (_) {}
 }
 
+function initChatgptCodex() {
+  const statusEl = el('adm-codexStatus');
+  if (!statusEl) return;
+
+  const metaEl = el('adm-codexMeta');
+  const modelsEl = el('adm-codexModels');
+  const msgEl = el('adm-codexMsg');
+  const connectBtn = el('adm-codexConnectBtn');
+  const refreshBtn = el('adm-codexRefreshBtn');
+  const disconnectBtn = el('adm-codexDisconnectBtn');
+  const codePanel = el('adm-codexCodePanel');
+  const verifyLink = el('adm-codexVerifyLink');
+  const userCodeEl = el('adm-codexUserCode');
+  const completeBtn = el('adm-codexCompleteBtn');
+  let flowId = '';
+  let pollTimer = null;
+
+  const setMsg = (text, cls) => {
+    if (!msgEl) return;
+    msgEl.textContent = text || '';
+    msgEl.className = cls || 'adm-ep-inline-msg';
+  };
+  const setHidden = (node, hidden) => {
+    if (node) node.classList.toggle('hidden', !!hidden);
+  };
+  const readJson = async (res) => {
+    try { return await res.json(); } catch { return {}; }
+  };
+  const clearPoll = () => {
+    if (pollTimer) window.clearInterval(pollTimer);
+    pollTimer = null;
+  };
+  const hideFlow = () => {
+    clearPoll();
+    flowId = '';
+    setHidden(codePanel, true);
+    if (verifyLink) { verifyLink.href = '#'; verifyLink.textContent = 'Open verification'; }
+    if (userCodeEl) userCodeEl.textContent = '';
+  };
+  const setButtonBusy = (button, busy, busyText, idleText) => {
+    if (!button) return;
+    button.disabled = !!busy;
+    button.textContent = busy ? busyText : idleText;
+  };
+
+  const renderStatus = (data) => {
+    const connected = !!(data && data.connected);
+    const credentialConnected = !!(connected || (data && data.credential_connected));
+    const endpointDisabled = credentialConnected && data && data.endpoint_enabled === false;
+    const models = Array.isArray(data && data.models) ? data.models : [];
+    statusEl.textContent = connected ? 'Connected' : (endpointDisabled ? 'Endpoint disabled' : 'Not connected');
+    if (metaEl) {
+      if (connected) {
+        const bits = [];
+        if (data.email) bits.push(data.email);
+        if (data.plan_type) bits.push(data.plan_type);
+        bits.push(`${models.length} model${models.length === 1 ? '' : 's'}`);
+        metaEl.textContent = bits.join(' | ');
+      } else if (endpointDisabled) {
+        metaEl.textContent = 'Disconnect this account, then reconnect ChatGPT/Codex';
+      } else {
+        metaEl.textContent = 'Connect a ChatGPT account for Codex-backed models';
+      }
+    }
+    if (modelsEl) {
+      modelsEl.textContent = connected && models.length
+        ? `Models: ${models.slice(0, 5).join(', ')}${models.length > 5 ? ', ...' : ''}`
+        : '';
+    }
+    setHidden(connectBtn, connected || credentialConnected);
+    setHidden(refreshBtn, !connected);
+    setHidden(disconnectBtn, !credentialConnected);
+    if (connected) hideFlow();
+  };
+
+  async function refreshStatus() {
+    try {
+      const res = await fetch('/api/chatgpt-codex/status', { credentials: 'same-origin' });
+      const data = await readJson(res);
+      if (!res.ok) {
+        statusEl.textContent = 'Unavailable';
+        if (metaEl) metaEl.textContent = data.detail || 'Could not read ChatGPT/Codex status';
+        setHidden(connectBtn, true);
+        setHidden(refreshBtn, true);
+        setHidden(disconnectBtn, true);
+        return data;
+      }
+      renderStatus(data);
+      return data;
+    } catch (e) {
+      statusEl.textContent = 'Unavailable';
+      if (metaEl) metaEl.textContent = 'Could not reach ChatGPT/Codex status';
+      setHidden(connectBtn, true);
+      setHidden(refreshBtn, true);
+      setHidden(disconnectBtn, true);
+      return {};
+    }
+  }
+  _refreshChatgptCodexStatus = refreshStatus;
+
+  async function completeDeviceFlow(polling) {
+    if (!flowId) return;
+    if (!polling) setButtonBusy(completeBtn, true, 'Checking...', 'Complete');
+    try {
+      const res = await fetch('/api/chatgpt-codex/device/complete', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ flow_id: flowId }),
+      });
+      const data = await readJson(res);
+      if (!res.ok) throw new Error(data.detail || 'Could not complete ChatGPT login');
+      if (data.authorized === false) {
+        if (!polling) setMsg('Waiting for ChatGPT authorization.', '');
+        return;
+      }
+      hideFlow();
+      if (data.endpoint_id) _recentlyAddedEpId = String(data.endpoint_id);
+      renderStatus(Object.assign({ connected: true }, data));
+      setMsg('ChatGPT/Codex connected.', 'admin-success');
+      await loadEndpoints();
+      await _selectAddedModelInChat({
+        id: data.endpoint_id || '',
+        name: 'ChatGPT Codex',
+        base_url: data.endpoint_id ? `odysseus://chatgpt-codex/${data.endpoint_id}` : '',
+        models: data.models || [],
+      });
+    } catch (e) {
+      if (!polling || /expired|not found/i.test(e.message || '')) {
+        setMsg(e.message || 'ChatGPT login failed', 'admin-error');
+        if (/expired|not found/i.test(e.message || '')) hideFlow();
+      }
+    } finally {
+      if (!polling) setButtonBusy(completeBtn, false, 'Checking...', 'Complete');
+    }
+  }
+
+  if (connectBtn) {
+    connectBtn.addEventListener('click', async () => {
+      setMsg('', '');
+      setButtonBusy(connectBtn, true, 'Starting...', 'Connect');
+      try {
+        const res = await fetch('/api/chatgpt-codex/device/start', {
+          method: 'POST',
+          credentials: 'same-origin',
+        });
+        const data = await readJson(res);
+        if (!res.ok) throw new Error(data.detail || 'Could not start ChatGPT login');
+        flowId = data.flow_id || '';
+        if (!flowId) throw new Error('ChatGPT login did not return a flow id');
+        if (verifyLink) {
+          verifyLink.href = data.verification_url || '#';
+          verifyLink.textContent = 'Open verification';
+        }
+        if (userCodeEl) userCodeEl.textContent = data.user_code || '';
+        setHidden(codePanel, false);
+        setMsg('Enter the code in ChatGPT, then click Complete.', '');
+        clearPoll();
+        const seconds = Math.max(2, Number(data.interval || 5));
+        pollTimer = window.setInterval(() => completeDeviceFlow(true), seconds * 1000);
+        if (data.verification_url) {
+          try { window.open(data.verification_url, '_blank', 'noopener'); } catch (_) {}
+        }
+      } catch (e) {
+        setMsg(e.message || 'Could not start ChatGPT login', 'admin-error');
+      } finally {
+        setButtonBusy(connectBtn, false, 'Starting...', 'Connect');
+      }
+    });
+  }
+
+  if (completeBtn) {
+    completeBtn.addEventListener('click', () => completeDeviceFlow(false));
+  }
+
+  if (refreshBtn) {
+    refreshBtn.addEventListener('click', async () => {
+      setMsg('', '');
+      setButtonBusy(refreshBtn, true, 'Loading...', 'Refresh');
+      try {
+        const res = await fetch('/api/chatgpt-codex/refresh', { method: 'POST', credentials: 'same-origin' });
+        const data = await readJson(res);
+        if (!res.ok) throw new Error(data.detail || 'Could not refresh Codex models');
+        const models = data.models || [];
+        setMsg(`Refreshed ${models.length} model${models.length === 1 ? '' : 's'}.`, 'admin-success');
+        await loadEndpoints();
+        await refreshStatus();
+      } catch (e) {
+        setMsg(e.message || 'Could not refresh Codex models', 'admin-error');
+      } finally {
+        setButtonBusy(refreshBtn, false, 'Loading...', 'Refresh');
+      }
+    });
+  }
+
+  if (disconnectBtn) {
+    disconnectBtn.addEventListener('click', async () => {
+      if (!window.confirm('Disconnect ChatGPT/Codex from Odysseus?')) return;
+      setMsg('', '');
+      setButtonBusy(disconnectBtn, true, 'Removing...', 'Disconnect');
+      try {
+        const res = await fetch('/api/chatgpt-codex/disconnect', {
+          method: 'POST',
+          credentials: 'same-origin',
+        });
+        const data = await readJson(res);
+        if (!res.ok) throw new Error(data.detail || 'Could not disconnect ChatGPT/Codex');
+        hideFlow();
+        renderStatus({ connected: false, models: [] });
+        setMsg('ChatGPT/Codex disconnected.', 'admin-success');
+        const endpointIds = Array.isArray(data.endpoint_ids) ? data.endpoint_ids : [];
+        await _refreshAfterEndpointChange(endpointIds);
+        await loadEndpoints();
+      } catch (e) {
+        setMsg(e.message || 'Could not disconnect ChatGPT/Codex', 'admin-error');
+      } finally {
+        setButtonBusy(disconnectBtn, false, 'Removing...', 'Disconnect');
+      }
+    });
+  }
+
+  refreshStatus();
+}
+
 async function loadEndpoints() {
   const listLocal = el('adm-epList-local');
   const listApi = el('adm-epList-api');
@@ -371,12 +603,12 @@ async function loadEndpoints() {
   const listLegacy = el('adm-epList');
   // Refresh model picker so new endpoints show up in chat
   if (window.modelsModule && window.modelsModule.refreshModels) {
-    window.modelsModule.refreshModels();
-    setTimeout(() => {
+    try { await window.modelsModule.refreshModels(true); } catch (_) {}
+    try {
       if (window.sessionModule && window.sessionModule.updateModelPicker) {
         window.sessionModule.updateModelPicker();
       }
-    }, 1500);
+    } catch (_) {}
   }
   if (settingsModule && typeof settingsModule.refreshAiModelEndpoints === 'function') {
     settingsModule.refreshAiModelEndpoints();
@@ -399,14 +631,18 @@ async function loadEndpoints() {
       return;
     }
     const rowHtml = data.map(ep => {
-      const visibleCount = ep.models.length;
+      const visibleCount = Array.isArray(ep.models) ? ep.models.length : 0;
       const totalCount = visibleCount + (ep.hidden_count || 0);
+      const isCodexProvider = ep.provider_type === 'chatgpt_codex' || /^odysseus:\/\/chatgpt-codex\//i.test(ep.base_url || '');
+      const detailText = isCodexProvider ? 'ChatGPT account provider' : (ep.base_url || '');
       // `ep.models` is the *visible* set — when every model is hidden it's
       // empty, but we still need to render the expand panel so the user can
       // un-hide them. Gate on the total instead.
-      const hasModels = ep.online && totalCount > 0;
+      const hasModels = !!ep.is_enabled && ep.online && totalCount > 0;
       const statusBadge = ep.status === 'empty'
         ? '<span class="admin-badge">no models</span>'
+        : ep.status === 'disabled'
+          ? '<span class="admin-badge admin-badge-off">disabled</span>'
         : ep.online
           ? `<span class="admin-badge">${visibleCount}/${totalCount} models enabled</span>`
           : '<span class="admin-badge admin-badge-off">offline</span>';
@@ -418,19 +654,20 @@ async function loadEndpoints() {
           <div style="display:flex;align-items:center;justify-content:space-between;${hasModels ? 'cursor:pointer;' : ''}padding:4px 0;" data-adm-ep-header="${ep.id}">
             <div class="admin-user-info" style="flex:1;flex-wrap:wrap;gap:0.3rem;">
               <span class="admin-user-name">${esc(ep.name)}</span>
+              ${isCodexProvider ? '<span class="admin-badge">ChatGPT</span>' : ''}
               ${ep.model_type === 'image' ? '<span class="admin-badge" style="background:color-mix(in srgb, var(--accent) 20%, transparent);color:var(--accent);">Image</span>' : ''}
               ${kindLabel ? `<span class="admin-badge">${esc(kindLabel)}</span>` : ''}
               ${statusBadge}
-              ${ep.is_enabled ? '' : '<span class="admin-badge admin-badge-off">disabled</span>'}
+              ${ep.is_enabled || ep.status === 'disabled' ? '' : '<span class="admin-badge admin-badge-off">disabled</span>'}
               ${hasModels ? '<span style="font-size:10px;opacity:0.4;">Click to manage models</span>' : ''}
             </div>
             <div style="display:flex;gap:4px;align-items:center;">
-              <button class="admin-btn-sm" data-adm-toggle-ep="${ep.id}">${ep.is_enabled ? 'Disable' : 'Enable'}</button>
-              <button class="admin-btn-delete" data-adm-del-ep="${ep.id}" data-adm-ep-online="${ep.online ? '1' : '0'}">Delete</button>
+              ${isCodexProvider ? '' : `<button class="admin-btn-sm" data-adm-toggle-ep="${ep.id}">${ep.is_enabled ? 'Disable' : 'Enable'}</button>`}
+              ${isCodexProvider ? '' : `<button class="admin-btn-delete" data-adm-del-ep="${ep.id}" data-adm-ep-online="${ep.online ? '1' : '0'}">Delete</button>`}
               ${hasModels ? '<svg class="admin-user-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="opacity:0.3;transition:transform 0.2s,opacity 0.2s;"><polyline points="6 9 12 15 18 9"/></svg>' : ''}
             </div>
           </div>
-          <div class="admin-ep-detail">${esc(ep.base_url)}${category === 'local' ? `<button type="button" class="admin-ep-copy-btn" data-adm-copy-url="${esc(ep.base_url)}" title="Copy URL" aria-label="Copy URL" style="background:none;border:none;padding:0 2px;margin-left:6px;cursor:pointer;color:inherit;opacity:0.45;vertical-align:-2px;line-height:1;"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>` : ''}${ep.has_key ? ' (key set)' : ''}</div>
+          <div class="admin-ep-detail">${esc(detailText)}${!isCodexProvider && category === 'local' ? `<button type="button" class="admin-ep-copy-btn" data-adm-copy-url="${esc(ep.base_url)}" title="Copy URL" aria-label="Copy URL" style="background:none;border:none;padding:0 2px;margin-left:6px;cursor:pointer;color:inherit;opacity:0.45;vertical-align:-2px;line-height:1;"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>` : ''}${!isCodexProvider && ep.has_key ? ' (key set)' : ''}</div>
           ${hasModels ? `<div class="mcp-tools-panel hidden" data-adm-ep-models-panel="${ep.id}"></div>` : ''}
         </div>`;
     });
@@ -449,7 +686,10 @@ async function loadEndpoints() {
       container.innerHTML = indices.map(i => rowHtml[i]).join('');
     };
     const localIdx = [], apiIdx = [];
-    data.forEach((ep, i) => ((ep.category || (_isLocalEndpoint(ep.base_url) ? 'local' : 'api')) === 'local' ? localIdx : apiIdx).push(i));
+    data.forEach((ep, i) => {
+      const epCategory = ep.category || (_isLocalEndpoint(ep.base_url) ? 'local' : 'api');
+      ((ep.provider_type === 'chatgpt_codex') || epCategory !== 'local' ? apiIdx : localIdx).push(i);
+    });
     // Sort each section: enabled endpoints first, disabled at the bottom.
     // Preserve original order within each group via stable sort.
     const _sortByEnabled = (a, b) => Number(!!data[b].is_enabled) - Number(!!data[a].is_enabled);
@@ -467,7 +707,21 @@ async function loadEndpoints() {
       return out;
     };
     queryAll('[data-adm-toggle-ep]').forEach(btn => {
-      btn.addEventListener('click', async (e) => { e.stopPropagation(); await fetch(`/api/model-endpoints/${btn.dataset.admToggleEp}`, { method: 'PATCH' }); loadEndpoints(); });
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const epId = btn.dataset.admToggleEp;
+        let data = {};
+        try {
+          const res = await fetch(`/api/model-endpoints/${epId}`, { method: 'PATCH' });
+          try { data = await res.json(); } catch (_) { data = {}; }
+          if (res.ok && data && data.is_enabled === false) {
+            await _refreshAfterEndpointChange(epId);
+          }
+        } finally {
+          await loadEndpoints();
+          if (_refreshChatgptCodexStatus) _refreshChatgptCodexStatus();
+        }
+      });
     });
     queryAll('[data-adm-copy-url]').forEach(btn => {
       btn.addEventListener('click', (e) => {
@@ -1072,7 +1326,7 @@ function initEndpointForm() {
   // Collapsible Add-Models subsections (API / Local). Both start collapsed
   // so the card is compact; the last-used state is remembered per section
   // in localStorage so a frequent API-adder doesn't re-expand every time.
-  document.querySelectorAll('#adm-add-api, #adm-add-local').forEach((sec) => {
+  document.querySelectorAll('#adm-add-api, #adm-add-local, #adm-add-chatgpt-codex').forEach((sec) => {
     const head = sec.querySelector('.adm-section-toggle');
     if (!head) return;
     const key = 'odysseus.addModels.' + sec.id + '.open';
@@ -2099,7 +2353,7 @@ function initDangerZone() {
    ═══════════════════════════════════════════ */
 function initAll() {
   modalEl = el('settings-modal');
-  const inits = [initSignupToggle, initAddUser, initEndpointForm, initMcpForm, initCalDAV, initBackup, initDangerZone, () => settingsModule.initIntegrations()];
+  const inits = [initSignupToggle, initAddUser, initEndpointForm, initChatgptCodex, initMcpForm, initCalDAV, initBackup, initDangerZone, () => settingsModule.initIntegrations()];
   for (const fn of inits) {
     try { fn(); } catch (e) { console.error('Admin init error in', fn.name || 'anonymous', e); }
   }
@@ -2110,6 +2364,7 @@ function initAll() {
 function refreshAll() {
   loadUsers();
   loadEndpoints();
+  if (_refreshChatgptCodexStatus) _refreshChatgptCodexStatus();
   loadBuiltinTools();
   loadMcpServers();
 }

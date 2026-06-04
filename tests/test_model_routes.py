@@ -24,9 +24,28 @@ if "core.database" not in sys.modules:
         "SessionLocal", "ModelEndpoint", "Session", "ChatMessage", "Document",
         "DocumentVersion", "GalleryImage", "GalleryAlbum", "Note",
         "CalendarCal", "CalendarEvent", "ScheduledTask", "TaskRun",
-        "McpServer",
+        "McpServer", "ChatgptCodexCredential", "Comparison",
     ]:
         setattr(_core_db, _name, MagicMock())
+    class _EncryptedText:
+        pass
+    _core_db.EncryptedText = _EncryptedText
+    _core_db.ChatgptCodexCredential = type(
+        "ChatgptCodexCredential",
+        (),
+        {
+            "id": MagicMock(),
+            "owner": MagicMock(),
+            "is_active": MagicMock(),
+            "__table__": types.SimpleNamespace(
+                c=types.SimpleNamespace(
+                    access_token=types.SimpleNamespace(type=_EncryptedText()),
+                    refresh_token=types.SimpleNamespace(type=_EncryptedText()),
+                    id_token=types.SimpleNamespace(type=_EncryptedText()),
+                )
+            )
+        },
+    )
     sys.modules["core.database"] = _core_db
 
 import routes.model_routes as model_routes
@@ -56,7 +75,299 @@ from routes.model_routes import (
 from src.llm_core import ANTHROPIC_MODELS
 
 
+def test_model_endpoint_cache_invalidator_calls_registered_callbacks():
+    calls = []
+
+    def callback():
+        calls.append("called")
+
+    model_routes._register_model_cache_invalidator(callback)
+    try:
+        model_routes.invalidate_model_endpoint_cache()
+    finally:
+        model_routes._MODEL_CACHE_INVALIDATORS.remove(callback)
+
+    assert calls == ["called"]
+
+
+def test_chatgpt_codex_model_picker_visibility_is_owner_bound():
+    assert model_routes._chatgpt_codex_visible_to_owner(
+        types.SimpleNamespace(provider_type="openai_compat", owner="bob"),
+        "alice",
+    ) is True
+    assert model_routes._chatgpt_codex_visible_to_owner(
+        types.SimpleNamespace(provider_type="chatgpt_codex", owner="alice"),
+        "alice",
+    ) is True
+    assert model_routes._chatgpt_codex_visible_to_owner(
+        types.SimpleNamespace(provider_type="chatgpt_codex", owner="bob"),
+        "alice",
+    ) is False
+    assert model_routes._chatgpt_codex_visible_to_owner(
+        types.SimpleNamespace(provider_type="chatgpt_codex", owner=None),
+        "alice",
+    ) is False
+    assert model_routes._chatgpt_codex_visible_to_owner(
+        types.SimpleNamespace(provider_type="chatgpt_codex", owner=None),
+        "",
+    ) is True
+
+
+def test_ping_chatgpt_codex_endpoint_uses_cached_catalog(monkeypatch):
+    endpoint = types.SimpleNamespace(
+        id="ep_123",
+        name="ChatGPT Codex",
+        base_url="odysseus://chatgpt-codex/ep_123",
+        provider_type="chatgpt_codex",
+        cached_models='["gpt-5.5", "gpt-5.4"]',
+        is_enabled=True,
+    )
+
+    class _Query:
+        def filter(self, *args):
+            return self
+
+        def all(self):
+            return [endpoint]
+
+    class _Db:
+        def query(self, model):
+            return _Query()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(model_routes, "SessionLocal", lambda: _Db())
+    monkeypatch.setattr(model_routes, "require_admin", lambda request: None)
+    monkeypatch.setattr(
+        model_routes,
+        "_probe_endpoint",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("live Codex probe")),
+    )
+
+    router = model_routes.setup_model_routes(model_discovery=None)
+    ping = next(route.endpoint for route in router.routes if route.endpoint.__name__ == "ping_endpoints")
+
+    result = ping(types.SimpleNamespace())
+
+    assert result["endpoints"] == [{
+        "id": "ep_123",
+        "name": "ChatGPT Codex",
+            "base_url": "odysseus://chatgpt-codex/ep_123",
+            "provider": "chatgpt_codex",
+            "category": "api",
+            "endpoint_kind": "api",
+            "latency_ms": None,
+        "status": "online",
+        "model_count": 2,
+        "cached_only": True,
+    }]
+
+
 # ── speech endpoint settings ──
+
+def test_probe_selected_chatgpt_codex_uses_cached_catalog(monkeypatch):
+    endpoint = types.SimpleNamespace(
+        id="ep_123",
+        name="ChatGPT Codex",
+        base_url="odysseus://chatgpt-codex/ep_123",
+        provider_type="chatgpt_codex",
+        cached_models=json.dumps(["gpt-5.5"]),
+        api_key=None,
+        is_enabled=True,
+    )
+
+    class _Query:
+        def filter(self, *args):
+            return self
+
+        def first(self):
+            return endpoint
+
+    class _Db:
+        def query(self, model):
+            return _Query()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(model_routes, "SessionLocal", lambda: _Db())
+    monkeypatch.setattr(model_routes, "require_admin", lambda request: None)
+    monkeypatch.setattr(
+        model_routes,
+        "_probe_endpoint",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("live Codex probe")),
+    )
+
+    router = model_routes.setup_model_routes(model_discovery=None)
+    probe = next(route.endpoint for route in router.routes if route.endpoint.__name__ == "probe_selected")
+
+    result = probe(
+        types.SimpleNamespace(),
+        {"models": [{"endpoint_id": "ep_123", "model": "gpt-5.5"}]},
+    )
+
+    assert result == {"results": [{"status": "ok", "model": "gpt-5.5", "endpoint_id": "ep_123"}]}
+
+
+def test_generic_endpoint_create_and_test_reject_chatgpt_codex_internal_url(monkeypatch):
+    monkeypatch.setattr(model_routes, "require_admin", lambda request: None)
+    router = model_routes.setup_model_routes(model_discovery=None)
+    create_endpoint = next(
+        route.endpoint for route in router.routes if route.endpoint.__name__ == "create_model_endpoint"
+    )
+    test_endpoint = next(
+        route.endpoint for route in router.routes if route.endpoint.__name__ == "test_model_endpoint"
+    )
+
+    for endpoint in (create_endpoint, test_endpoint):
+        with pytest.raises(model_routes.HTTPException) as exc:
+            endpoint(types.SimpleNamespace(), base_url="odysseus://chatgpt-codex/ep_123")
+        assert exc.value.status_code == 400
+
+
+def test_generic_endpoint_delete_rejects_chatgpt_codex_row(monkeypatch):
+    endpoint = types.SimpleNamespace(
+        id="ep_123",
+        provider_type="chatgpt_codex",
+        base_url="odysseus://chatgpt-codex/ep_123",
+    )
+
+    class _Query:
+        def filter(self, *args):
+            return self
+
+        def first(self):
+            return endpoint
+
+    class _Db:
+        def query(self, model):
+            return _Query()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(model_routes, "SessionLocal", lambda: _Db())
+    monkeypatch.setattr(model_routes, "require_admin", lambda request: None)
+
+    router = model_routes.setup_model_routes(model_discovery=None)
+    delete_endpoint = next(
+        route.endpoint for route in router.routes if route.endpoint.__name__ == "delete_model_endpoint"
+    )
+
+    with pytest.raises(model_routes.HTTPException) as exc:
+        delete_endpoint("ep_123", types.SimpleNamespace())
+
+    assert exc.value.status_code == 400
+
+
+def test_generic_endpoint_patch_rejects_chatgpt_codex_row(monkeypatch):
+    endpoint = types.SimpleNamespace(
+        id="ep_123",
+        provider_type="chatgpt_codex",
+        base_url="odysseus://chatgpt-codex/ep_123",
+    )
+
+    class _Query:
+        def filter(self, *args):
+            return self
+
+        def first(self):
+            return endpoint
+
+    class _Db:
+        def query(self, model):
+            return _Query()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(model_routes, "SessionLocal", lambda: _Db())
+    monkeypatch.setattr(model_routes, "require_admin", lambda request: None)
+
+    router = model_routes.setup_model_routes(model_discovery=None)
+    patch_endpoint = next(
+        route.endpoint for route in router.routes if route.endpoint.__name__ == "toggle_model_endpoint"
+    )
+
+    request = types.SimpleNamespace(headers={})
+    with pytest.raises(model_routes.HTTPException) as exc:
+        asyncio.run(patch_endpoint("ep_123", request))
+
+    assert exc.value.status_code == 400
+
+
+def test_model_endpoints_marks_other_users_chatgpt_codex_unavailable_for_settings(monkeypatch):
+    endpoints = [
+        types.SimpleNamespace(
+            id="bob_codex",
+            name="Bob Codex",
+            base_url="odysseus://chatgpt-codex/bob_codex",
+            api_key=None,
+            is_enabled=True,
+            cached_models=json.dumps(["gpt-5.5"]),
+            hidden_models=None,
+            model_type="llm",
+            supports_tools=False,
+            provider_type="chatgpt_codex",
+            owner="bob",
+        ),
+        types.SimpleNamespace(
+            id="admin_codex",
+            name="Admin Codex",
+            base_url="odysseus://chatgpt-codex/admin_codex",
+            api_key=None,
+            is_enabled=True,
+            cached_models=json.dumps(["gpt-5.5"]),
+            hidden_models=None,
+            model_type="llm",
+            supports_tools=False,
+            provider_type="chatgpt_codex",
+            owner="admin",
+        ),
+        types.SimpleNamespace(
+            id="shared_api",
+            name="Shared API",
+            base_url="https://api.example.com/v1",
+            api_key=None,
+            is_enabled=True,
+            cached_models=json.dumps(["shared-model"]),
+            hidden_models=None,
+            model_type="llm",
+            supports_tools=True,
+            provider_type="openai_compat",
+            owner=None,
+        ),
+    ]
+
+    class _Query:
+        def order_by(self, *args):
+            return self
+
+        def all(self):
+            return endpoints
+
+    class _Db:
+        def query(self, model):
+            return _Query()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(model_routes, "SessionLocal", lambda: _Db())
+    monkeypatch.setattr(model_routes, "require_admin", lambda request: None)
+
+    router = model_routes.setup_model_routes(model_discovery=None)
+    list_endpoint = next(
+        route.endpoint for route in router.routes if route.endpoint.__name__ == "list_model_endpoints"
+    )
+    result = list_endpoint(types.SimpleNamespace(state=types.SimpleNamespace(current_user="admin")))
+    by_id = {row["id"]: row for row in result}
+
+    assert by_id["bob_codex"]["settings_visible"] is False
+    assert by_id["admin_codex"]["settings_visible"] is True
+    assert by_id["shared_api"]["settings_visible"] is True
+
 
 def test_speech_endpoint_dependents_include_stt():
     settings = {"stt_provider": "endpoint:voice"}
@@ -287,6 +598,11 @@ class TestIsChatModel:
     def test_legacy_openai_instruct_is_not_chat(self):
         assert _is_chat_model("gpt-3.5-turbo-instruct") is False
 
+    def test_chatgpt_codex_provider_allows_codex_model_ids(self):
+        assert _is_chat_model("gpt-5.3-codex", "chatgpt_codex") is True
+        assert _is_chat_model("codex-mini-latest", "chatgpt_codex") is True
+        assert _is_chat_model("gpt-5.3-codex") is False
+
 
 # ── _classify_endpoint ──
 
@@ -359,6 +675,9 @@ class TestClassifyEndpoint:
         assert result["status_code"] == 200
         assert seen == [("GET", "http://100.117.136.97:34521/v1")]
         assert all(not url.endswith("/models") for _, url in seen)
+
+    def test_chatgpt_codex_internal_url_is_api(self):
+        assert _classify_endpoint("odysseus://chatgpt-codex/ep_123") == "api"
 
 
 # ── setup probing ──
@@ -457,6 +776,15 @@ class TestSetupProbeSafety:
         monkeypatch.setattr(model_routes.httpx, "get", fake_get)
 
         assert _probe_endpoint("https://api.anthropic.com/v1") == ANTHROPIC_MODELS
+
+    def test_chatgpt_codex_probe_is_cached_only_and_does_not_live_probe(self, monkeypatch):
+        monkeypatch.setattr(
+            model_routes,
+            "_chatgpt_codex_models",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("live Codex probe")),
+        )
+
+        assert _probe_endpoint("odysseus://chatgpt-codex/ep_123", timeout=11) == []
 
 def test_ollama_endpoint_error_message_includes_troubleshooting():
     msg = model_routes._model_endpoint_error_message(

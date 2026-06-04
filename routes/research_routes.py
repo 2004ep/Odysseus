@@ -37,13 +37,14 @@ def _first_chat_model(models) -> str:
     return (models[0] if models else "")
 
 
-def _resolve_research_endpoint(sess) -> tuple:
+def _resolve_research_endpoint(sess, owner: str | None = None) -> tuple:
     """Return (endpoint_url, model, headers) for Deep Research, checking admin overrides."""
     url, model, headers = resolve_endpoint(
         "research",
         fallback_url=sess.endpoint_url,
         fallback_model=sess.model,
         fallback_headers=sess.headers,
+        owner=owner,
     )
     return url, model, headers
 
@@ -369,6 +370,12 @@ def setup_research_routes(research_handler, session_manager=None) -> APIRouter:
         if body.endpoint_id:
             from src.database import SessionLocal
             from src.endpoint_resolver import normalize_base, build_chat_url, build_headers
+            from src.auth_helpers import owner_filter
+            from services.chatgpt_codex import (
+                PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+                endpoint_visible_to_owner as chatgpt_codex_endpoint_visible_to_owner,
+                internal_url_for_endpoint as chatgpt_codex_internal_url_for_endpoint,
+            )
             db = SessionLocal()
             try:
                 # Owner-scoped: never resolve another user's private endpoint
@@ -377,9 +384,16 @@ def setup_research_routes(research_handler, session_manager=None) -> APIRouter:
                 ep = _owned_enabled_endpoint(db, user, body.endpoint_id)
                 if not ep:
                     raise HTTPException(404, "Endpoint not found or disabled")
-                base = normalize_base(ep.base_url)
-                ep_url = build_chat_url(base)
-                ep_headers = build_headers(ep.api_key, base)
+                if not chatgpt_codex_endpoint_visible_to_owner(ep, user or ""):
+                    raise HTTPException(404, "Endpoint not found or disabled")
+                if getattr(ep, "provider_type", "openai_compat") == CHATGPT_CODEX_PROVIDER_TYPE:
+                    base = chatgpt_codex_internal_url_for_endpoint(ep.id)
+                    ep_url = base
+                    ep_headers = {}
+                else:
+                    base = normalize_base(ep.base_url)
+                    ep_url = build_chat_url(base)
+                    ep_headers = build_headers(ep.api_key, base)
                 ep_model = body.model or ""
                 if not ep_model:
                     try:
@@ -392,20 +406,26 @@ def setup_research_routes(research_handler, session_manager=None) -> APIRouter:
             finally:
                 db.close()
         else:
-            ep_url, ep_model, ep_headers = resolve_endpoint("research")
+            ep_url, ep_model, ep_headers = resolve_endpoint("research", owner=user)
             if not ep_url:
-                ep_url, ep_model, ep_headers = resolve_endpoint("utility")
+                ep_url, ep_model, ep_headers = resolve_endpoint("utility", owner=user)
             # When neither research nor utility is configured, use the user's
             # configured DEFAULT model (default_endpoint_id/default_model) rather
             # than arbitrarily grabbing the first enabled endpoint's first model
             # (which surfaced gpt-3.5). "Default" should mean the default model.
             if not ep_url:
-                ep_url, ep_model, ep_headers = resolve_endpoint("default")
+                ep_url, ep_model, ep_headers = resolve_endpoint("default", owner=user)
             if not ep_url:
-                ep_url, ep_model, ep_headers = resolve_endpoint("chat")
+                ep_url, ep_model, ep_headers = resolve_endpoint("chat", owner=user)
             if not ep_url:
                 from src.database import SessionLocal
                 from src.endpoint_resolver import normalize_base, build_chat_url, build_headers
+                from src.auth_helpers import owner_filter
+                from services.chatgpt_codex import (
+                    PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+                    endpoint_visible_to_owner as chatgpt_codex_endpoint_visible_to_owner,
+                    internal_url_for_endpoint as chatgpt_codex_internal_url_for_endpoint,
+                )
                 db = SessionLocal()
                 try:
                     # Owner-scoped first-enabled fallback: the caller's own rows
@@ -414,9 +434,14 @@ def setup_research_routes(research_handler, session_manager=None) -> APIRouter:
                     # /api/v1/chat fallback (webhook_routes._first_enabled_endpoint).
                     ep = _owned_enabled_endpoint(db, user)
                     if ep:
-                        base = normalize_base(ep.base_url)
-                        ep_url = build_chat_url(base)
-                        ep_headers = build_headers(ep.api_key, base)
+                        if getattr(ep, "provider_type", "openai_compat") == CHATGPT_CODEX_PROVIDER_TYPE:
+                            base = chatgpt_codex_internal_url_for_endpoint(ep.id)
+                            ep_url = base
+                            ep_headers = {}
+                        else:
+                            base = normalize_base(ep.base_url)
+                            ep_url = build_chat_url(base)
+                            ep_headers = build_headers(ep.api_key, base)
                         ep_model = ""
                         if ep.cached_models:
                             try:
@@ -572,23 +597,43 @@ def setup_research_routes(research_handler, session_manager=None) -> APIRouter:
                 ep_headers = dict(r_headers)
 
         if not ep_url or not ep_model:
-            _merge(*resolve_endpoint("chat"))
+            _merge(*resolve_endpoint("chat", owner=user))
         if not ep_url or not ep_model:
-            _merge(*resolve_endpoint("research"))
+            _merge(*resolve_endpoint("research", owner=user))
         if not ep_url or not ep_model:
-            _merge(*resolve_endpoint("utility"))
+            _merge(*resolve_endpoint("utility", owner=user))
         if not ep_url or not ep_model:
             # Last resort: any enabled endpoint
             from src.database import SessionLocal
             from src.database import ModelEndpoint
             from src.endpoint_resolver import normalize_base, build_chat_url, build_headers
+            from src.auth_helpers import owner_filter
+            from services.chatgpt_codex import (
+                PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+                endpoint_visible_to_owner as chatgpt_codex_endpoint_visible_to_owner,
+                internal_url_for_endpoint as chatgpt_codex_internal_url_for_endpoint,
+            )
             db = SessionLocal()
             try:
-                ep = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True).first()
+                q = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True)
+                if user:
+                    q = owner_filter(q, ModelEndpoint, user)
+                ep = next(
+                    (
+                        candidate for candidate in q.all()
+                        if chatgpt_codex_endpoint_visible_to_owner(candidate, user or "")
+                    ),
+                    None,
+                )
                 if ep:
-                    base = normalize_base(ep.base_url)
-                    fallback_url = build_chat_url(base)
-                    fallback_headers = build_headers(ep.api_key, base)
+                    if getattr(ep, "provider_type", "openai_compat") == CHATGPT_CODEX_PROVIDER_TYPE:
+                        base = chatgpt_codex_internal_url_for_endpoint(ep.id)
+                        fallback_url = base
+                        fallback_headers = {}
+                    else:
+                        base = normalize_base(ep.base_url)
+                        fallback_url = build_chat_url(base)
+                        fallback_headers = build_headers(ep.api_key, base)
                     fallback_model = ""
                     if ep.cached_models:
                         try:

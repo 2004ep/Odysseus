@@ -72,8 +72,10 @@ def setup_preset_routes(preset_manager) -> APIRouter:
     async def expand_character_prompt(request: Request) -> Dict[str, Any]:
         """Use AI to expand a rough character description into a full system prompt."""
         from src.ai_interaction import _resolve_model
+        from src.auth_helpers import get_current_user
         from src.llm_core import llm_call_async
 
+        user = get_current_user(request)
         data = await request.json()
         draft = (data.get("prompt") or "").strip()
         name = (data.get("name") or "").strip()
@@ -100,7 +102,7 @@ def setup_preset_routes(preset_manager) -> APIRouter:
 
         try:
             model_spec = data.get("model") or ""
-            url, model, headers = _resolve_model(model_spec)
+            url, model, headers = _resolve_model(model_spec, owner=user)
             result = await llm_call_async(url, model, messages, temperature=0.8, max_tokens=500, headers=headers)
             return {"success": True, "prompt": result.strip()}
         except Exception as e:

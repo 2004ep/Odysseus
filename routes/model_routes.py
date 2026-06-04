@@ -25,9 +25,52 @@ from src.endpoint_resolver import (
     build_models_url,
     build_headers,
 )
-from src.auth_helpers import _auth_disabled, owner_filter
+from src.auth_helpers import _auth_disabled, effective_user, owner_filter
+from services.chatgpt_codex import (
+    PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+    endpoint_visible_to_owner as _chatgpt_codex_endpoint_visible_to_owner,
+    internal_url_for_endpoint as _chatgpt_codex_internal_url,
+    is_internal_url as _is_chatgpt_codex_internal_url,
+    list_model_ids_for_internal_url as _chatgpt_codex_models,
+)
 
 logger = logging.getLogger(__name__)
+
+_MODEL_CACHE_INVALIDATORS = []
+
+
+def _register_model_cache_invalidator(callback):
+    if callback not in _MODEL_CACHE_INVALIDATORS:
+        _MODEL_CACHE_INVALIDATORS.append(callback)
+
+
+def invalidate_model_endpoint_cache() -> None:
+    """Invalidate all live /api/models cache instances."""
+    for callback in list(_MODEL_CACHE_INVALIDATORS):
+        try:
+            callback()
+        except Exception:
+            logger.debug("model cache invalidator failed", exc_info=True)
+
+
+def _chatgpt_codex_visible_to_owner(endpoint, owner: str = "") -> bool:
+    """Return whether an endpoint may be offered in this caller's model picker."""
+    return _chatgpt_codex_endpoint_visible_to_owner(endpoint, owner)
+
+
+def _model_ids_from_cache(raw) -> List[str]:
+    if not raw:
+        return []
+    try:
+        models = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return []
+    return [str(model) for model in models] if isinstance(models, list) else []
+
+
+def _cached_model_ids(endpoint) -> List[str]:
+    return _model_ids_from_cache(getattr(endpoint, "cached_models", None))
+
 
 _SPEECH_ENDPOINT_SETTINGS = (
     ("tts_provider", "tts_model", "tts-1", "Text to Speech"),
@@ -120,6 +163,42 @@ def _clear_user_pref_endpoint_refs(all_prefs: dict, ep_id: str) -> int:
         if isinstance(prefs, dict) and _clear_endpoint_settings_for_endpoint(prefs, ep_id):
             cleared_users += 1
     return cleared_users
+
+
+def clear_model_endpoint_references(
+    ep_id: str,
+    *,
+    include_speech: bool = True,
+    clear_settings: bool = True,
+    clear_user_preferences: bool = True,
+) -> Dict[str, Any]:
+    """Clear settings and per-user preferences that reference an endpoint."""
+    cleared_settings = []
+    if clear_settings:
+        settings = _load_settings()
+        cleared_settings = _clear_endpoint_settings_for_endpoint(
+            settings,
+            ep_id,
+            include_speech=include_speech,
+        )
+        if cleared_settings:
+            _save_settings(settings)
+
+    cleared_user_preferences = 0
+    if clear_user_preferences:
+        try:
+            from routes.prefs_routes import _load as _load_prefs, _save as _save_prefs
+            all_prefs = _load_prefs()
+            cleared_user_preferences = _clear_user_pref_endpoint_refs(all_prefs, ep_id)
+            if cleared_user_preferences:
+                _save_prefs(all_prefs)
+        except Exception as e:
+            logger.warning("Failed to clear user prefs for endpoint %s: %s", ep_id, e)
+
+    return {
+        "cleared_settings": cleared_settings,
+        "cleared_user_preferences": cleared_user_preferences,
+    }
 
 
 # Loopback hosts a user might type for a local model server (LM Studio,
@@ -487,8 +566,10 @@ _NON_CHAT_EXACT_PREFIXES = (
 )
 
 
-def _is_chat_model(model_id: str) -> bool:
+def _is_chat_model(model_id: str, provider_type: str = "") -> bool:
     """Return True if the model ID looks like a chat/completions-capable model."""
+    if provider_type == CHATGPT_CODEX_PROVIDER_TYPE:
+        return True
     mid = model_id.lower()
     for prefix in _NON_CHAT_PREFIXES:
         if mid.startswith(prefix):
@@ -581,6 +662,8 @@ def _classify_endpoint(base_url: str, endpoint_kind: str = "auto") -> str:
     """Return 'local' if the endpoint URL points to a private/local address, else 'api'.
     Includes the Tailscale CGNAT range (100.64.0.0/10) so tailnet-hosted
     servers (e.g. Cookbook serve endpoints) get reachability-probed too."""
+    if _is_chatgpt_codex_internal_url(base_url):
+        return "api"
     kind = _normalize_endpoint_kind(endpoint_kind)
     if kind == "local":
         return "local"
@@ -616,6 +699,11 @@ def _effective_endpoint_kind(ep: Any, base_url: str) -> str:
 def _probe_endpoint(base_url: str, api_key: str = None, timeout: int = 5) -> List[str]:
     """Probe a base URL's /models endpoint and return list of model IDs.
     For Anthropic, queries their /v1/models API, falling back to hardcoded list."""
+    if _is_chatgpt_codex_internal_url(base_url):
+        # Generic endpoint probing must not live-refresh user-owned OAuth
+        # credentials. ChatGPT/Codex connect/refresh routes call the provider
+        # adapter directly after owner-scoped credential validation.
+        return []
     from src.endpoint_resolver import resolve_url
     base = resolve_url(_normalize_base(base_url))
     if _detect_provider(base) == "anthropic":
@@ -700,6 +788,12 @@ def _probe_endpoint(base_url: str, api_key: str = None, timeout: int = 5) -> Lis
 
 def _ping_endpoint(base_url: str, api_key: str = None, timeout: float = 1.5) -> Dict[str, Any]:
     """Reachability probe that does not require installed/listed models."""
+    if _is_chatgpt_codex_internal_url(base_url):
+        return {
+            "reachable": False,
+            "status_code": None,
+            "error": "ChatGPT/Codex endpoints are managed through the ChatGPT/Codex connection flow",
+        }
     from src.endpoint_resolver import resolve_url
     base = resolve_url(_normalize_base(base_url))
     headers = build_headers(api_key, base)
@@ -871,6 +965,7 @@ def setup_model_routes(model_discovery):
     # Track model-list refreshes by URL+key. This prevents repeated picker/API
     # opens from starting duplicate /models probes, and gives slow/offline
     # providers a cooldown after failures.
+    _register_model_cache_invalidator(_invalidate_models_cache)
     _refresh_state: Dict[str, Dict[str, Any]] = {}
     _refresh_inflight = {"v": False}  # coarse single-flight guard
     _REFRESH_FAILURE_BASE = 300.0
@@ -948,6 +1043,12 @@ def setup_model_routes(model_discovery):
                     now = _time.time()
                     groups: Dict[str, Dict[str, Any]] = {}
                     for ep in endpoints:
+                        if getattr(ep, "provider_type", "openai_compat") == CHATGPT_CODEX_PROVIDER_TYPE:
+                            # ChatGPT/Codex credentials are user-owned and may
+                            # refresh during discovery. Do not let a global
+                            # background picker refresh use another user's
+                            # entitlement-backed credential.
+                            continue
                         ok, info = _should_refresh_endpoint(ep, now, force=force)
                         if not ok:
                             continue
@@ -1027,8 +1128,15 @@ def setup_model_routes(model_discovery):
             db.close()
 
         for ep in endpoints:
-            base = _normalize_base(ep.base_url)
-            provider = _detect_provider(base)
+            provider_type = getattr(ep, "provider_type", "openai_compat") or "openai_compat"
+            if provider_type == CHATGPT_CODEX_PROVIDER_TYPE and not _chatgpt_codex_visible_to_owner(ep, owner):
+                continue
+            if provider_type == CHATGPT_CODEX_PROVIDER_TYPE:
+                base = _chatgpt_codex_internal_url(ep.id)
+                provider = CHATGPT_CODEX_PROVIDER_TYPE
+            else:
+                base = _normalize_base(ep.base_url)
+                provider = _detect_provider(base)
             # Use cached models — background refresh keeps them updated
             model_ids = _cached_model_ids(ep)
             ep_model_type = getattr(ep, "model_type", None) or "llm"
@@ -1041,7 +1149,7 @@ def setup_model_routes(model_discovery):
             category = _classify_endpoint(base, kind)
 
             if model_ids:
-                curated_key = _match_provider_curated(base, None)
+                curated_key = provider if provider_type == CHATGPT_CODEX_PROVIDER_TYPE else _match_provider_curated(base, None)
                 curated, extra = _curate_models(model_ids, curated_key)
                 items.append({
                     "host": "custom",
@@ -1056,6 +1164,7 @@ def setup_model_routes(model_discovery):
                     "category": category,
                     "endpoint_kind": kind,
                     "model_type": ep_model_type,
+                    "provider_type": provider_type,
                 })
             else:
                 # Endpoint unreachable but still show it greyed out
@@ -1072,6 +1181,7 @@ def setup_model_routes(model_discovery):
                     "category": category,
                     "endpoint_kind": kind,
                     "model_type": ep_model_type,
+                    "provider_type": provider_type,
                     "offline": True,
                 })
 
@@ -1084,8 +1194,7 @@ def setup_model_routes(model_discovery):
         # Require auth; "" is the unconfigured single-user mode, treated as
         # "see everything" by _fetch_models.
         try:
-            from src.auth_helpers import get_current_user as _gcu
-            owner = _gcu(request) or ""
+            owner = effective_user(request) or ""
         except Exception:
             owner = ""
         # Reject anonymous in configured deployments — no leaking the model
@@ -1145,6 +1254,8 @@ def setup_model_routes(model_discovery):
             endpoints = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True).all()
             local_eps = []
             for ep in endpoints:
+                if getattr(ep, "provider_type", "openai_compat") == CHATGPT_CODEX_PROVIDER_TYPE:
+                    continue
                 base = _normalize_base(ep.base_url)
                 kind = _effective_endpoint_kind(ep, base)
                 if _classify_endpoint(base, kind) == "local":
@@ -1198,9 +1309,15 @@ def setup_model_routes(model_discovery):
 
         results = []
         for ep in endpoints:
-            base = _normalize_base(ep.base_url)
-            provider = _detect_provider(base)
-            kind = _effective_endpoint_kind(ep, base)
+            provider_type = getattr(ep, "provider_type", "openai_compat") or "openai_compat"
+            if provider_type == CHATGPT_CODEX_PROVIDER_TYPE:
+                base = _chatgpt_codex_internal_url(ep.id)
+                provider = CHATGPT_CODEX_PROVIDER_TYPE
+                kind = "api"
+            else:
+                base = _normalize_base(ep.base_url)
+                provider = _detect_provider(base)
+                kind = _effective_endpoint_kind(ep, base)
             cached_count = len(_cached_model_ids(ep))
             entry = {
                 "id": ep.id,
@@ -1210,18 +1327,25 @@ def setup_model_routes(model_discovery):
                 "category": _classify_endpoint(base, kind),
                 "endpoint_kind": kind,
             }
-            try:
-                t0 = _time.time()
-                ping = _ping_endpoint(base, ep.api_key, timeout=1.5)
-                entry["latency_ms"] = round((_time.time() - t0) * 1000)
-                entry["status"] = "online" if ping.get("reachable") or cached_count else "offline"
-                entry["error"] = ping.get("error")
-                entry["model_count"] = cached_count or (len(ANTHROPIC_MODELS) if provider == "anthropic" else 0)
-            except Exception as e:
+            if provider_type == CHATGPT_CODEX_PROVIDER_TYPE:
+                models = _cached_model_ids(ep)
                 entry["latency_ms"] = None
-                entry["status"] = "online" if cached_count else "offline"
-                entry["error"] = str(e)
-                entry["model_count"] = cached_count
+                entry["status"] = "online" if models else "empty"
+                entry["model_count"] = len(models)
+                entry["cached_only"] = True
+            else:
+                try:
+                    t0 = _time.time()
+                    ping = _ping_endpoint(base, ep.api_key, timeout=1.5)
+                    entry["latency_ms"] = round((_time.time() - t0) * 1000)
+                    entry["status"] = "online" if ping.get("reachable") or cached_count else "offline"
+                    entry["error"] = ping.get("error")
+                    entry["model_count"] = cached_count or (len(ANTHROPIC_MODELS) if provider == "anthropic" else 0)
+                except Exception as e:
+                    entry["latency_ms"] = None
+                    entry["status"] = "online" if cached_count else "offline"
+                    entry["error"] = str(e)
+                    entry["model_count"] = cached_count
             results.append(entry)
 
         return {"endpoints": results}
@@ -1249,7 +1373,12 @@ def setup_model_routes(model_discovery):
                 if ep_id and ep_id not in endpoints_cache:
                     ep = db.query(ModelEndpoint).filter(ModelEndpoint.id == ep_id).first()
                     if ep:
-                        endpoints_cache[ep_id] = {"base_url": ep.base_url, "api_key": ep.api_key}
+                        endpoints_cache[ep_id] = {
+                            "base_url": ep.base_url,
+                            "api_key": ep.api_key,
+                            "provider_type": getattr(ep, "provider_type", "openai_compat"),
+                            "cached_models": ep.cached_models,
+                        }
                 ep_data = endpoints_cache.get(ep_id)
                 if not ep_data:
                     # Try to find by base_url from the model's endpoint field
@@ -1260,9 +1389,15 @@ def setup_model_routes(model_discovery):
                         results.append({"model": model_id, "status": "fail", "error": "Endpoint not found"})
                         continue
 
-                base = _normalize_base(ep_data["base_url"])
-                _with_tools = item.get("with_tools", False)
-                result = _probe_single_model(base, ep_data.get("api_key"), model_id, timeout=8, with_tools=_with_tools)
+                if ep_data.get("provider_type") == CHATGPT_CODEX_PROVIDER_TYPE:
+                    models = _model_ids_from_cache(ep_data.get("cached_models"))
+                    result = {"status": "ok" if model_id in models else "fail"}
+                    if model_id not in models:
+                        result["error"] = "Model not found in cached ChatGPT Codex catalog"
+                else:
+                    base = _normalize_base(ep_data["base_url"])
+                    _with_tools = item.get("with_tools", False)
+                    result = _probe_single_model(base, ep_data.get("api_key"), model_id, timeout=8, with_tools=_with_tools)
                 result["model"] = model_id
                 result["endpoint_id"] = ep_id
                 results.append(result)
@@ -1289,6 +1424,8 @@ def setup_model_routes(model_discovery):
                     "name": ep.name,
                     "base_url": ep.base_url,
                     "api_key": ep.api_key,
+                    "provider_type": getattr(ep, "provider_type", "openai_compat"),
+                    "cached_models": ep.cached_models,
                 })
         finally:
             db.close()
@@ -1302,8 +1439,12 @@ def setup_model_routes(model_discovery):
             total = 0
             ok_count = 0
             for ep in ep_data:
-                base = _normalize_base(ep["base_url"])
-                all_models = _probe_endpoint(base, ep.get("api_key"))
+                if ep.get("provider_type") == CHATGPT_CODEX_PROVIDER_TYPE:
+                    base = _chatgpt_codex_internal_url(ep["id"])
+                    all_models = _model_ids_from_cache(ep.get("cached_models"))
+                else:
+                    base = _normalize_base(ep["base_url"])
+                    all_models = _probe_endpoint(base, ep.get("api_key"))
                 # Update cached_models in DB
                 if all_models:
                     db2 = SessionLocal()
@@ -1318,13 +1459,16 @@ def setup_model_routes(model_discovery):
                     yield f"data: {json.dumps({'type': 'probe_start', 'endpoint': ep['name'], 'model_count': 0, 'error': 'No models found or endpoint offline'})}\n\n"
                     continue
 
-                models = [m for m in all_models if _is_chat_model(m)]
+                models = [m for m in all_models if _is_chat_model(m, ep.get("provider_type", ""))]
                 skipped = len(all_models) - len(models)
                 yield f"data: {json.dumps({'type': 'probe_start', 'endpoint': ep['name'], 'model_count': len(models), 'skipped': skipped})}\n\n"
 
                 for model_id in models:
                     total += 1
-                    result = _probe_single_model(base, ep.get("api_key"), model_id, timeout=8)
+                    if ep.get("provider_type") == CHATGPT_CODEX_PROVIDER_TYPE:
+                        result = {"status": "ok", "latency_ms": 0}
+                    else:
+                        result = _probe_single_model(base, ep.get("api_key"), model_id, timeout=8)
                     result["type"] = "probe_result"
                     result["endpoint"] = ep["name"]
                     result["model"] = model_id
@@ -1365,20 +1509,30 @@ def setup_model_routes(model_discovery):
     @router.get("/model-endpoints")
     def list_model_endpoints(request: Request) -> List[Dict[str, Any]]:
         require_admin(request)
+        try:
+            from src.auth_helpers import get_current_user as _gcu
+            _owner = _gcu(request) or ""
+        except Exception:
+            _owner = ""
         db = SessionLocal()
         try:
             rows = db.query(ModelEndpoint).order_by(ModelEndpoint.created_at).all()
             results = []
             for r in rows:
+                provider_type = getattr(r, "provider_type", "openai_compat") or "openai_compat"
                 all_models = _cached_model_ids(r)
                 hidden = _hidden_model_ids(r)
                 pinned = _normalize_model_ids(getattr(r, "pinned_models", None))
                 visible = _visible_models(all_models, r.hidden_models, pinned)
                 # Endpoint counts as reachable if it has any model — including
                 # admin-pinned IDs that a probe would never surface.
-                status = "online" if (all_models or pinned) else "offline"
+                status = "disabled" if not r.is_enabled else ("online" if (all_models or pinned) else "offline")
                 ping = None
-                if not all_models and not pinned and r.is_enabled:
+                if not r.is_enabled:
+                    pass
+                elif provider_type == CHATGPT_CODEX_PROVIDER_TYPE:
+                    status = "online" if (all_models or pinned) else "empty"
+                elif not all_models and not pinned:
                     ping = _ping_endpoint(r.base_url, r.api_key, timeout=1.0)
                     if ping.get("reachable"):
                         status = "empty"
@@ -1393,7 +1547,7 @@ def setup_model_routes(model_discovery):
                     "models": visible,
                     "pinned_models": pinned,
                     "hidden_count": len(hidden),
-                    "online": status != "offline",
+                    "online": status in {"online", "empty"},
                     "status": status,
                     "ping_error": (ping or {}).get("error") if ping else None,
                     "model_type": getattr(r, "model_type", None) or "llm",
@@ -1403,6 +1557,9 @@ def setup_model_routes(model_discovery):
                     "model_refresh_mode": _endpoint_refresh_mode(r, kind),
                     "model_refresh_interval": getattr(r, "model_refresh_interval", None),
                     "model_refresh_timeout": getattr(r, "model_refresh_timeout", None),
+                    "provider_type": provider_type,
+                    "owner": getattr(r, "owner", None),
+                    "settings_visible": _chatgpt_codex_visible_to_owner(r, _owner),
                 })
             return results
         finally:
@@ -1433,6 +1590,8 @@ def setup_model_routes(model_discovery):
         base_url = _normalize_base(base_url)
         if not base_url:
             raise HTTPException(400, "Base URL is required")
+        if _is_chatgpt_codex_internal_url(base_url):
+            raise HTTPException(400, "Use the ChatGPT/Codex connection flow for this provider")
         # Resolve hostname via Tailscale if DNS fails
         from src.endpoint_resolver import resolve_url
         base_url = resolve_url(base_url)
@@ -1612,6 +1771,8 @@ def setup_model_routes(model_discovery):
         base_url = _normalize_base(base_url)
         if not base_url:
             raise HTTPException(400, "Base URL is required")
+        if _is_chatgpt_codex_internal_url(base_url):
+            raise HTTPException(400, "Use the ChatGPT/Codex connection flow for this provider")
         from src.endpoint_resolver import resolve_url
         base_url = resolve_url(base_url)
         base_url = _rewrite_loopback_for_docker(base_url)
@@ -1640,9 +1801,32 @@ def setup_model_routes(model_discovery):
             ep = db.query(ModelEndpoint).filter(ModelEndpoint.id == ep_id).first()
             if not ep:
                 raise HTTPException(404, "Endpoint not found")
-            ep_data = {"id": ep.id, "name": ep.name, "base_url": ep.base_url, "api_key": ep.api_key}
+            ep_data = {
+                "id": ep.id,
+                "name": ep.name,
+                "base_url": ep.base_url,
+                "api_key": ep.api_key,
+                "provider_type": getattr(ep, "provider_type", "openai_compat"),
+                "cached_models": ep.cached_models,
+            }
         finally:
             db.close()
+
+        if ep_data.get("provider_type") == CHATGPT_CODEX_PROVIDER_TYPE:
+            all_models = _model_ids_from_cache(ep_data.get("cached_models"))
+            def _stream_codex():
+                db2 = SessionLocal()
+                try:
+                    ep_obj = db2.query(ModelEndpoint).filter(ModelEndpoint.id == ep_id).first()
+                    if ep_obj:
+                        ep_obj.hidden_models = None
+                        db2.commit()
+                finally:
+                    db2.close()
+                _invalidate_models_cache()
+                yield f"data: {json.dumps({'type': 'probe_start', 'endpoint': ep_data['name'], 'model_count': len(all_models), 'skipped': 0})}\n\n"
+                yield f"data: {json.dumps({'type': 'probe_done', 'total': len(all_models), 'ok': len(all_models), 'hidden': 0})}\n\n"
+            return StreamingResponse(_stream_codex(), media_type="text/event-stream")
 
         base = _normalize_base(ep_data["base_url"])
         all_models = _probe_endpoint(base, ep_data["api_key"])
@@ -1698,7 +1882,10 @@ def setup_model_routes(model_discovery):
                 raise HTTPException(404, "Endpoint not found")
             hidden = _hidden_model_ids(ep)
             all_models = _cached_model_ids(ep)
-            if refresh:
+            provider_type = getattr(ep, "provider_type", "openai_compat") or "openai_compat"
+            if refresh and provider_type == CHATGPT_CODEX_PROVIDER_TYPE:
+                response.headers["X-Model-Refresh-Status"] = "cached-only"
+            elif refresh:
                 base = _normalize_base(ep.base_url)
                 kind = _effective_endpoint_kind(ep, base)
                 category = _classify_endpoint(base, kind)
@@ -1777,13 +1964,13 @@ def setup_model_routes(model_discovery):
         # no per-user default yet, we resolve via the owner-scoped endpoint
         # lookup below (last-resort: first enabled endpoint THIS user owns).
         # Unauthenticated single-user mode keeps the old behavior.
-        from src.auth_helpers import get_current_user as _gcu
         try:
-            _user = _gcu(request) or ""
+            _user = effective_user(request) or ""
         except Exception:
             _user = ""
-        # Admins resolve via the global defaults (they own them, and the
-        # scoped resolution was making the picker disappear for them).
+        # Admins resolve via global defaults for ordinary endpoints, but
+        # ChatGPT/Codex rows remain owner-bound because they use per-user
+        # OAuth credentials.
         # Regular users get per-user prefs with NO global fallback for the
         # model/endpoint values — that's what was leaking the previous
         # admin's pick into every new account's composer.
@@ -1807,6 +1994,9 @@ def setup_model_routes(model_discovery):
             _fallbacks = settings.get("default_model_fallbacks") or []
         db = SessionLocal()
         try:
+            def _is_visible_default_endpoint(candidate) -> bool:
+                return bool(candidate and _chatgpt_codex_visible_to_owner(candidate, _user))
+
             ep = None
             if ep_id:
                 ep_q = db.query(ModelEndpoint).filter(
@@ -1814,11 +2004,13 @@ def setup_model_routes(model_discovery):
                 )
                 # Honor the same owner-scope rule as /api/models — a per-user
                 # default that points at an endpoint owned by a different user
-                # mustn't silently resolve. Admins are exempt (they manage the
-                # global pool).
+                # mustn't silently resolve. Admins manage the ordinary global
+                # pool, but ChatGPT/Codex rows remain owner-bound.
                 if _user and not _is_admin:
                     ep_q = owner_filter(ep_q, ModelEndpoint, _user)
                 ep = ep_q.first()
+                if not _is_visible_default_endpoint(ep):
+                    ep = None
             # Configured fallback chain — when the chosen default endpoint is
             # gone/disabled, honor the user's configured `default_model_fallbacks`
             # in order BEFORE arbitrarily grabbing the first enabled endpoint.
@@ -1838,7 +2030,7 @@ def setup_model_routes(model_discovery):
                     if _user and not _is_admin:
                         cand_q = owner_filter(cand_q, ModelEndpoint, _user)
                     cand = cand_q.first()
-                    if cand:
+                    if _is_visible_default_endpoint(cand):
                         ep = cand
                         # Use the fallback entry's model. Reset even when empty
                         # so we don't carry the prior endpoint's stale model onto
@@ -1855,16 +2047,23 @@ def setup_model_routes(model_discovery):
                 _last_q = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True)
                 if _user and not _is_admin:
                     _last_q = owner_filter(_last_q, ModelEndpoint, _user, include_shared=False)
-                ep = _last_q.first()
+                for cand in _last_q.all():
+                    if _is_visible_default_endpoint(cand):
+                        ep = cand
+                        model = ""
+                        break
             if not ep:
                 return {"endpoint_id": "", "endpoint_url": "", "model": ""}
-            base = _normalize_base(ep.base_url)
+            provider_type = getattr(ep, "provider_type", "openai_compat") or "openai_compat"
+            base = _chatgpt_codex_internal_url(ep.id) if provider_type == CHATGPT_CODEX_PROVIDER_TYPE else _normalize_base(ep.base_url)
             chat_url = build_chat_url(base)
             if not model and (getattr(ep, "cached_models", None) or getattr(ep, "pinned_models", None)):
                 try:
                     visible = _visible_models(ep.cached_models, getattr(ep, "hidden_models", None), getattr(ep, "pinned_models", None))
-                    if visible:
+                    if visible and (not model or model not in visible):
                         model = visible[0]
+                    elif not visible:
+                        model = ""
                 except Exception:
                     pass
             return {"endpoint_id": ep.id, "endpoint_url": chat_url, "model": model}
@@ -1888,6 +2087,8 @@ def setup_model_routes(model_discovery):
             ep = db.query(ModelEndpoint).filter(ModelEndpoint.id == ep_id).first()
             if not ep:
                 raise HTTPException(404, "Endpoint not found")
+            if getattr(ep, "provider_type", "openai_compat") == CHATGPT_CODEX_PROVIDER_TYPE:
+                raise HTTPException(400, "Use the ChatGPT/Codex connection flow for this provider")
             if body:
                 if "supports_tools" in body:
                     v = body["supports_tools"]
@@ -1925,6 +2126,8 @@ def setup_model_routes(model_discovery):
                         if _new_base.endswith(_suffix):
                             _new_base = _new_base[: -len(_suffix)].rstrip("/")
                     _new_base = _normalize_base(_new_base)
+                    if _is_chatgpt_codex_internal_url(_new_base):
+                        raise HTTPException(400, "Use the ChatGPT/Codex connection flow for this provider")
                     if _new_base:
                         ep.base_url = _new_base
             else:
@@ -1954,24 +2157,19 @@ def setup_model_routes(model_discovery):
 
     def _clear_settings_for_endpoint(ep_id: str) -> list:
         """Clear all settings that reference this endpoint. Returns list of cleared labels."""
-        settings = _load_settings()
-        cleared = _clear_endpoint_settings_for_endpoint(settings, ep_id, include_speech=True)
-        if cleared:
-            _save_settings(settings)
-        return cleared
+        return clear_model_endpoint_references(
+            ep_id,
+            include_speech=True,
+            clear_user_preferences=False,
+        )["cleared_settings"]
 
     def _clear_user_prefs_for_endpoint(ep_id: str) -> int:
         """Clear per-user endpoint selections and fallback chains."""
-        try:
-            from routes.prefs_routes import _load as _load_prefs, _save as _save_prefs
-            all_prefs = _load_prefs()
-            cleared_users = _clear_user_pref_endpoint_refs(all_prefs, ep_id)
-            if cleared_users:
-                _save_prefs(all_prefs)
-            return cleared_users
-        except Exception as e:
-            logger.warning("Failed to clear user prefs for endpoint %s: %s", ep_id, e)
-            return 0
+        return clear_model_endpoint_references(
+            ep_id,
+            include_speech=False,
+            clear_settings=False,
+        )["cleared_user_preferences"]
 
     def _session_uses_endpoint_url(session_url: str, base_url: str) -> bool:
         if not session_url or not base_url:
@@ -2035,6 +2233,8 @@ def setup_model_routes(model_discovery):
             ep = db.query(ModelEndpoint).filter(ModelEndpoint.id == ep_id).first()
             if not ep:
                 raise HTTPException(404, "Endpoint not found")
+            if getattr(ep, "provider_type", "openai_compat") == CHATGPT_CODEX_PROVIDER_TYPE:
+                raise HTTPException(400, "Use Disconnect in the ChatGPT/Codex panel")
             # Clean up any settings that reference this endpoint
             cleared = _clear_settings_for_endpoint(ep_id)
             cleared_user_preferences = _clear_user_prefs_for_endpoint(ep_id)

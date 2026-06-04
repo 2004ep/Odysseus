@@ -587,6 +587,8 @@ app.include_router(setup_embedding_routes())
 # Models
 from routes.model_routes import setup_model_routes
 app.include_router(setup_model_routes(model_discovery))
+from routes.chatgpt_codex_routes import setup_chatgpt_codex_routes
+app.include_router(setup_chatgpt_codex_routes())
 
 # TTS
 from routes.tts_routes import setup_tts_routes

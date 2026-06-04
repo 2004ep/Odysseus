@@ -27,7 +27,7 @@ from src.request_models import MemoryAddRequest
 from core.database import SessionLocal
 from src.llm_core import llm_call_async
 from services.memory.memory_extractor import audit_memories
-from src.auth_helpers import get_current_user, require_user
+from src.auth_helpers import effective_user, require_user
 from src.endpoint_resolver import resolve_endpoint
 from src.upload_limits import read_upload_limited
 
@@ -40,7 +40,20 @@ def setup_memory_routes(memory_manager: MemoryManager, session_manager: SessionM
     router = APIRouter(prefix="/api/memory", tags=["memory"])
 
     def _owner(request: Request) -> Optional[str]:
-        return get_current_user(request)
+        return effective_user(request)
+
+    def _verify_session_access(request: Request, session_id: Optional[str]) -> bool:
+        if not session_id:
+            return True
+        from routes.session_routes import _verify_session_owner
+        _verify_session_owner(request, session_id, session_manager)
+        return True
+
+    def _can_read_session(request: Request, session_id: Optional[str]) -> bool:
+        try:
+            return _verify_session_access(request, session_id)
+        except HTTPException:
+            return False
 
     def _assert_session_owner(session_obj, user):
         """SECURITY: 404 if the caller does not own this session.
@@ -106,6 +119,8 @@ def setup_memory_routes(memory_manager: MemoryManager, session_manager: SessionM
         if memory_manager.find_duplicates(text, user_mem):
             return {"ok": True, "count": len(user_mem), "message": "Memory already exists"}
 
+        if memory_data.session_id:
+            _verify_session_access(request, memory_data.session_id)
         new_entry = memory_manager.add_entry(text, memory_data.source, memory_data.category, owner=user)
         if memory_data.session_id:
             new_entry["session_id"] = memory_data.session_id
@@ -163,7 +178,7 @@ def setup_memory_routes(memory_manager: MemoryManager, session_manager: SessionM
                 memory["timestamp_str"] = "Unknown"
 
             session_id = memory.get("session_id")
-            if session_id and session_id in session_manager.sessions:
+            if session_id and session_id in session_manager.sessions and _can_read_session(request, session_id):
                 session = session_manager.get_session(session_id)
                 memory["session_name"] = session.name if session else f"Session {session_id[:6]}"
             else:
@@ -177,6 +192,7 @@ def setup_memory_routes(memory_manager: MemoryManager, session_manager: SessionM
     def get_memory_by_session(request: Request, session_id: str):
         """Get all memories associated with a specific session."""
         user = _owner(request)
+        _verify_session_access(request, session_id)
         try:
             _session_obj = session_manager.get_session(session_id)
         except KeyError:
@@ -207,6 +223,7 @@ def setup_memory_routes(memory_manager: MemoryManager, session_manager: SessionM
     async def extract_memory(request: Request, session: str = Form(...)) -> Dict[str, List[str]]:
         """Analyze a session's chat history and return memory suggestions."""
         require_user(request)
+        _verify_session_access(request, session)
         try:
             sess = session_manager.get_session(session)
         except KeyError:
@@ -256,41 +273,17 @@ def setup_memory_routes(memory_manager: MemoryManager, session_manager: SessionM
         Uses the default model from settings, or falls back to a session's model.
         Returns before and after memory counts.
         """
-        from routes.model_routes import _load_settings, _normalize_base, build_chat_url
-        from core.database import ModelEndpoint
-        import json as _json
-
+        user = _owner(request)
         endpoint_url = model = None
         headers = {}
 
-        # Try default model from settings first
-        settings = _load_settings()
-        ep_id = settings.get("default_endpoint_id", "")
-        default_model = settings.get("default_model", "")
-        if ep_id:
-            db = SessionLocal()
-            try:
-                ep = db.query(ModelEndpoint).filter(
-                    ModelEndpoint.id == ep_id, ModelEndpoint.is_enabled == True
-                ).first()
-                if ep:
-                    base = _normalize_base(ep.base_url)
-                    endpoint_url = build_chat_url(base)
-                    model = default_model
-                    if not model and ep.models:
-                        try:
-                            models = _json.loads(ep.models) if isinstance(ep.models, str) else ep.models
-                            if models:
-                                model = models[0]
-                        except Exception:
-                            pass
-                    if ep.api_key:
-                        headers = {"Authorization": f"Bearer {ep.api_key}"}
-            finally:
-                db.close()
+        # Try the caller's default model first. The shared resolver applies
+        # per-user prefs, owner filtering, and ChatGPT/Codex visibility rules.
+        endpoint_url, model, headers = resolve_endpoint("default", owner=user)
 
         # Fall back to session model if no default configured
         if not endpoint_url and session:
+            _verify_session_access(request, session)
             try:
                 sess = session_manager.get_session(session)
                 _assert_session_owner(sess, _owner(request))
@@ -303,7 +296,6 @@ def setup_memory_routes(memory_manager: MemoryManager, session_manager: SessionM
         if not endpoint_url or not model:
             raise HTTPException(400, "No default model configured — set one in Settings")
 
-        user = _owner(request)
         result = await audit_memories(
             memory_manager,
             memory_vector,
@@ -342,6 +334,7 @@ def setup_memory_routes(memory_manager: MemoryManager, session_manager: SessionM
         headers = {}
 
         if session:
+            _verify_session_access(request, session)
             try:
                 sess = session_manager.get_session(session)
                 _assert_session_owner(sess, _owner(request))

@@ -2,6 +2,7 @@
 import re
 import html
 import json
+import os
 import uuid
 from datetime import datetime
 from fastapi import APIRouter, Form, HTTPException, Response, Request
@@ -72,7 +73,8 @@ def _verify_session_owner(request: Request, session_id: str, session_manager=Non
     that only care about persisted sessions keep their exact prior behavior.
     """
     user = effective_user(request)
-    if not user:
+    anonymous_single_user = not user and os.getenv("AUTH_ENABLED", "true").lower() == "false"
+    if not user and not anonymous_single_user:
         raise HTTPException(403, "Authentication required")
     db = SessionLocal()
     try:
@@ -80,13 +82,16 @@ def _verify_session_owner(request: Request, session_id: str, session_manager=Non
     finally:
         db.close()
     if row is not None:
+        if anonymous_single_user and row.owner is None:
+            return
         if row.owner != user:
             raise HTTPException(404, f"Session {session_id} not found")
         return
     # No DB row — allow the caller to act on an in-memory ghost they own.
     if session_manager is not None:
         ghost = getattr(session_manager, "sessions", {}).get(session_id)
-        if ghost is not None and getattr(ghost, "owner", None) == user:
+        ghost_owner = getattr(ghost, "owner", None)
+        if ghost is not None and (ghost_owner == user or (anonymous_single_user and ghost_owner is None)):
             return
     raise HTTPException(404, f"Session {session_id} not found")
 
@@ -118,11 +123,64 @@ def _reject_raw_endpoint_url_for_non_admin(
         return
     if not endpoint_url:
         return
+    try:
+        from services.chatgpt_codex import is_internal_url as _is_chatgpt_codex_internal_url
+        if _is_chatgpt_codex_internal_url(endpoint_url):
+            raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
     # Raw URLs make the server dial whatever host the request supplies. For
     # non-admin users, require a saved endpoint row so normal owner scoping and
     # endpoint validation have already happened.
     if user and not _current_user_is_admin(request, user):
         raise HTTPException(403, "Choose a registered model endpoint")
+
+
+def _assert_chatgpt_codex_endpoint_visible(endpoint_row, user: str | None) -> None:
+    try:
+        from services.chatgpt_codex import endpoint_visible_to_owner
+        if not endpoint_visible_to_owner(endpoint_row, user or ""):
+            raise HTTPException(400, "Model endpoint no longer exists")
+    except HTTPException:
+        raise
+    except Exception:
+        # If the provider module cannot be inspected, fail closed only for
+        # explicit ChatGPT/Codex rows.
+        if getattr(endpoint_row, "provider_type", "openai_compat") == "chatgpt_codex":
+            raise HTTPException(400, "Model endpoint no longer exists")
+
+
+def _assert_chatgpt_codex_url_visible(endpoint_url: str | None, user: str | None) -> None:
+    try:
+        from core.database import ModelEndpoint
+        from services.chatgpt_codex import (
+            PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+            endpoint_id_from_internal_url,
+            endpoint_visible_to_owner,
+            is_internal_url,
+        )
+    except Exception:
+        if str(endpoint_url or "").startswith("odysseus://chatgpt-codex/"):
+            raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+        return
+    if not is_internal_url(endpoint_url):
+        return
+    endpoint_id = endpoint_id_from_internal_url(endpoint_url)
+    if not endpoint_id:
+        raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+    db = SessionLocal()
+    try:
+        ep = db.query(ModelEndpoint).filter(
+            ModelEndpoint.id == endpoint_id,
+            ModelEndpoint.provider_type == CHATGPT_CODEX_PROVIDER_TYPE,
+            ModelEndpoint.is_enabled == True,
+        ).first()
+        if not ep or not endpoint_visible_to_owner(ep, user or ""):
+            raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+    finally:
+        db.close()
 
 
 def _persist_session_headers(session_id: str, headers: dict | None) -> None:
@@ -228,6 +286,7 @@ def setup_session_routes(session_manager: SessionManager, config: dict, webhook_
             last_msg_map = {}
             mode_map = {}
             msg_count_map = {}
+            endpoint_id_map = {}
             rows = db.query(DbSession.id, DbSession.folder, DbSession.total_input_tokens, DbSession.total_output_tokens, DbSession.is_important, DbSession.created_at, DbSession.updated_at, DbSession.last_message_at, DbSession.mode, DbSession.message_count).filter(DbSession.archived == False).all()
             for row in rows:
                 folder_map[row.id] = row.folder
@@ -258,11 +317,54 @@ def setup_session_routes(session_manager: SessionManager, config: dict, webhook_
                 .filter(GalleryImage.session_id != None)
                 .distinct().all()
             )
+            try:
+                from core.database import ModelEndpoint
+                from src.auth_helpers import owner_filter
+                from src.endpoint_resolver import build_chat_url, normalize_base
+                from services.chatgpt_codex import (
+                    PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+                    endpoint_visible_to_owner,
+                    internal_url_for_endpoint,
+                )
+
+                ep_q = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True)
+                if user:
+                    ep_q = owner_filter(ep_q, ModelEndpoint, user)
+                for ep in ep_q.all():
+                    if not endpoint_visible_to_owner(ep, user or ""):
+                        continue
+                    provider_type = getattr(ep, "provider_type", "openai_compat") or "openai_compat"
+                    urls = []
+                    if provider_type == CHATGPT_CODEX_PROVIDER_TYPE:
+                        urls.append(internal_url_for_endpoint(ep.id))
+                    else:
+                        base = normalize_base(getattr(ep, "base_url", "") or "")
+                        urls.extend([base, build_chat_url(base)])
+                    for url in urls:
+                        key = (url or "").rstrip("/")
+                        if key:
+                            endpoint_id_map.setdefault(key, ep.id)
+            except Exception:
+                endpoint_id_map = {}
         finally:
             db.close()
 
+        def _endpoint_id_for_session(s) -> str:
+            key = (getattr(s, "endpoint_url", "") or "").rstrip("/")
+            if not key:
+                return ""
+            found = endpoint_id_map.get(key, "")
+            if found:
+                return found
+            try:
+                from services.chatgpt_codex import endpoint_id_from_internal_url
+                return endpoint_id_from_internal_url(key)
+            except Exception:
+                return ""
+
         sessions = [{"id": s.id, "name": s.name, "model": _public_model(s.name, s.model),
                      "endpoint_url": s.endpoint_url, "rag": s.rag,
+                     "endpoint_id": _endpoint_id_for_session(s),
                      "archived": s.archived, "folder": folder_map.get(s.id),
                      "total_tokens": token_map.get(s.id, 0),
                      "is_important": important_map.get(s.id, False),
@@ -292,10 +394,11 @@ def setup_session_routes(session_manager: SessionManager, config: dict, webhook_
         endpoint_id: str = Form(""),
     ):
         skip_val = str(skip_validation).lower() == "true"
-        user = get_current_user(request)
+        user = effective_user(request)
+        raw_url_user = get_current_user(request)
         endpoint_api_key = ""
         endpoint_base_url = ""
-        _reject_raw_endpoint_url_for_non_admin(request, user, endpoint_id, endpoint_url)
+        _reject_raw_endpoint_url_for_non_admin(request, raw_url_user, endpoint_id, endpoint_url)
         if endpoint_id and endpoint_id.strip():
             from core.database import ModelEndpoint
             from src.auth_helpers import owner_filter
@@ -311,9 +414,15 @@ def setup_session_routes(session_manager: SessionManager, config: dict, webhook_
                 endpoint_row = q.first()
                 if not endpoint_row:
                     raise HTTPException(400, "Model endpoint no longer exists")
+                _assert_chatgpt_codex_endpoint_visible(endpoint_row, user)
                 endpoint_base_url = endpoint_row.base_url or ""
                 endpoint_api_key = endpoint_row.api_key or ""
-                endpoint_url = build_chat_url(normalize_base(endpoint_base_url))
+                if getattr(endpoint_row, "provider_type", "openai_compat") == "chatgpt_codex":
+                    from services.chatgpt_codex import internal_url_for_endpoint
+                    endpoint_url = internal_url_for_endpoint(endpoint_row.id)
+                    endpoint_api_key = ""
+                else:
+                    endpoint_url = build_chat_url(normalize_base(endpoint_base_url))
             finally:
                 _db.close()
 
@@ -431,8 +540,9 @@ def setup_session_routes(session_manager: SessionManager, config: dict, webhook_
                 db.close()
         # Switch model/endpoint mid-session
         if model is not None and endpoint_url is not None:
-            user = get_current_user(request)
-            _reject_raw_endpoint_url_for_non_admin(request, user, endpoint_id, endpoint_url)
+            user = effective_user(request)
+            raw_url_user = get_current_user(request)
+            _reject_raw_endpoint_url_for_non_admin(request, raw_url_user, endpoint_id, endpoint_url)
             endpoint_api_key = ""
             endpoint_base_url = ""
             if endpoint_id:
@@ -450,9 +560,15 @@ def setup_session_routes(session_manager: SessionManager, config: dict, webhook_
                     ep = q.first()
                     if not ep:
                         raise HTTPException(400, "Model endpoint no longer exists")
+                    _assert_chatgpt_codex_endpoint_visible(ep, user)
                     endpoint_base_url = ep.base_url or ""
                     endpoint_api_key = ep.api_key or ""
-                    endpoint_url = build_chat_url(normalize_base(endpoint_base_url))
+                    if getattr(ep, "provider_type", "openai_compat") == "chatgpt_codex":
+                        from services.chatgpt_codex import internal_url_for_endpoint
+                        endpoint_url = internal_url_for_endpoint(ep.id)
+                        endpoint_api_key = ""
+                    else:
+                        endpoint_url = build_chat_url(normalize_base(endpoint_base_url))
                 finally:
                     _db.close()
             session.model = model
@@ -889,11 +1005,13 @@ def setup_session_routes(session_manager: SessionManager, config: dict, webhook_
         from src.endpoint_resolver import resolve_endpoint
         from src.llm_core import llm_call_async
 
-        url, model, headers = resolve_endpoint("utility", owner=get_current_user(request))
+        user = effective_user(request)
+        url, model, headers = resolve_endpoint("utility", owner=user)
         if not url or not model:
             url, model, headers = session.endpoint_url, session.model, session.headers
         if not url or not model:
             raise HTTPException(400, "No model configured for compaction")
+        _assert_chatgpt_codex_url_visible(url, user)
 
         prior_compactions = sum(
             1 for m in history

@@ -24,6 +24,7 @@ class _FakeModelEndpoint:
     id = _FakeColumn("id")
     is_enabled = _FakeColumn("is_enabled")
     owner = _FakeColumn("owner")
+    provider_type = _FakeColumn("provider_type")
 
 
 class _FakeDbSession:
@@ -77,6 +78,7 @@ def _install_model_route_import_stubs(monkeypatch):
     db_mod.SessionLocal = lambda: _FakeDb([])
     db_mod.ModelEndpoint = _FakeModelEndpoint
     db_mod.Session = _FakeDbSession
+    db_mod.ChatgptCodexCredential = MagicMock()
     db_mod.Document = MagicMock()
     db_mod.DocumentVersion = MagicMock()
     db_mod.GalleryImage = MagicMock()
@@ -235,6 +237,107 @@ def test_default_chat_uses_owned_endpoint_as_regular_user_last_resort(monkeypatc
     }
 
 
+def test_default_chat_admin_skips_other_users_chatgpt_codex_default(monkeypatch):
+    _install_model_route_import_stubs(monkeypatch)
+    import routes.model_routes as model_routes
+
+    codex_ep = SimpleNamespace(
+        id="codex",
+        base_url="odysseus://chatgpt-codex/codex",
+        is_enabled=True,
+        owner="bob",
+        provider_type="chatgpt_codex",
+        cached_models='["gpt-5.5"]',
+        hidden_models=None,
+    )
+    fallback_ep = SimpleNamespace(
+        id="fallback",
+        base_url="http://localhost:11434",
+        is_enabled=True,
+        owner=None,
+        provider_type="openai_compat",
+        cached_models='["fallback-model"]',
+        hidden_models=None,
+    )
+
+    monkeypatch.setattr(model_routes, "ModelEndpoint", _FakeModelEndpoint)
+    monkeypatch.setattr(model_routes, "SessionLocal", lambda: _FakeDb([codex_ep, fallback_ep]))
+    monkeypatch.setattr(
+        model_routes,
+        "_load_settings",
+        lambda: {"default_endpoint_id": "codex", "default_model": "gpt-5.5"},
+    )
+    monkeypatch.setattr(model_routes, "_normalize_base", lambda base: base.rstrip("/"))
+    monkeypatch.setattr(model_routes, "build_chat_url", lambda base: f"{base}/chat/completions")
+
+    request = SimpleNamespace(
+        state=SimpleNamespace(current_user="admin"),
+        app=SimpleNamespace(state=SimpleNamespace(
+            auth_manager=SimpleNamespace(is_admin=lambda user: True)
+        )),
+    )
+
+    assert _default_chat_endpoint()(request) == {
+        "endpoint_id": "fallback",
+        "endpoint_url": "http://localhost:11434/chat/completions",
+        "model": "fallback-model",
+    }
+
+
+def test_default_chat_skips_other_users_chatgpt_codex_fallback(monkeypatch):
+    _install_model_route_import_stubs(monkeypatch)
+    import routes.model_routes as model_routes
+
+    codex_ep = SimpleNamespace(
+        id="codex",
+        base_url="odysseus://chatgpt-codex/codex",
+        is_enabled=True,
+        owner="bob",
+        provider_type="chatgpt_codex",
+        cached_models='["gpt-5.5"]',
+        hidden_models=None,
+    )
+    regular_ep = SimpleNamespace(
+        id="regular",
+        base_url="http://localhost:11434",
+        is_enabled=True,
+        owner=None,
+        provider_type="openai_compat",
+        cached_models='["regular-model"]',
+        hidden_models=None,
+    )
+
+    monkeypatch.setattr(model_routes, "ModelEndpoint", _FakeModelEndpoint)
+    monkeypatch.setattr(model_routes, "SessionLocal", lambda: _FakeDb([codex_ep, regular_ep]))
+    monkeypatch.setattr(
+        model_routes,
+        "_load_settings",
+        lambda: {
+            "default_endpoint_id": "missing",
+            "default_model": "stale-model",
+            "default_model_fallbacks": [
+                {"endpoint_id": "codex", "model": "gpt-5.5"},
+                {"endpoint_id": "regular", "model": "regular-model"},
+            ],
+        },
+    )
+    monkeypatch.setattr(model_routes, "_normalize_base", lambda base: base.rstrip("/"))
+    monkeypatch.setattr(model_routes, "build_chat_url", lambda base: f"{base}/chat/completions")
+
+    request = SimpleNamespace(
+        state=SimpleNamespace(current_user="admin"),
+        app=SimpleNamespace(state=SimpleNamespace(
+            auth_manager=SimpleNamespace(is_admin=lambda user: True)
+        )),
+    )
+
+    assert _default_chat_endpoint()(request) == {
+        "endpoint_id": "regular",
+        "endpoint_url": "http://localhost:11434/chat/completions",
+        "model": "regular-model",
+    }
+
+
 def test_preset_manager_persists_inject_fields(tmp_path):
     manager = PresetManager(str(tmp_path))
 
@@ -365,7 +468,7 @@ async def test_build_chat_context_incognito_does_not_duplicate_current_user_mess
     def fake_add_user_message(sess, chat_handler, preprocessed, incognito=False):
         sess.messages.append({"role": "user", "content": preprocessed.user_content})
 
-    async def fake_maybe_compact(sess, endpoint_url, model, messages, headers):
+    async def fake_maybe_compact(sess, endpoint_url, model, messages, headers, **kwargs):
         return messages, 123, False
 
     monkeypatch.setattr(chat_helpers, "preprocess", fake_preprocess)
@@ -470,6 +573,27 @@ def test_public_agent_policy_hides_sensitive_tools(monkeypatch):
     assert "app_api" in blocked
     assert "serve_preset" in blocked
     assert "manage_tasks" in blocked
+
+
+@pytest.mark.asyncio
+async def test_app_api_blocks_chatgpt_codex_credential_routes():
+    from src.tool_implementations import do_app_api
+
+    for path in (
+        "/api/chatgpt-codex/disconnect",
+        "/api/chatgpt-codex%2Fdisconnect",
+        "/api/tokens",
+        "/api%2Ftokens",
+        "/api/tokens?x=1",
+        "/api%2Ftokens?x=1",
+    ):
+        result = await do_app_api(
+            json.dumps({"method": "POST", "path": path}),
+            owner="admin",
+        )
+
+        assert result["exit_code"] == 1
+        assert "Path blocked for safety" in result["error"]
 
 
 @pytest.mark.asyncio

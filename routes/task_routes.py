@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from core.database import SessionLocal, ScheduledTask, TaskRun
-from src.auth_helpers import get_current_user
+from src.auth_helpers import effective_user
 from src.task_scheduler import compute_next_run, HOUSEKEEPING_DEFAULTS
 from routes.prefs_routes import _load_for_user, _save_for_user
 
@@ -33,6 +33,7 @@ class TaskCreate(BaseModel):
     trigger_count: Optional[int] = None           # fire every N events
     output_target: str = "session"
     model: Optional[str] = None
+    endpoint_id: Optional[str] = None
     endpoint_url: Optional[str] = None
     then_task_id: Optional[str] = None            # chain: run this task after success
     notifications_enabled: Optional[bool] = None  # None lets action-specific defaults apply
@@ -53,6 +54,7 @@ class TaskUpdate(BaseModel):
     trigger_count: Optional[int] = None
     output_target: Optional[str] = None
     model: Optional[str] = None
+    endpoint_id: Optional[str] = None
     endpoint_url: Optional[str] = None
     then_task_id: Optional[str] = None
     notifications_enabled: Optional[bool] = None
@@ -128,6 +130,7 @@ def _run_to_dict(r: TaskRun) -> dict:
         "error": r.error,
         "tokens_used": r.tokens_used,
         "model": r.model,
+        "endpoint_url": getattr(r, "endpoint_url", None),
     }
 
 
@@ -137,16 +140,93 @@ def _run_research_id(task: ScheduledTask) -> str:
     return ""
 
 
+def _resolve_task_endpoint_override(
+    db,
+    *,
+    owner: str | None,
+    endpoint_id: str | None,
+    endpoint_url: str | None,
+) -> str | None:
+    """Resolve a task endpoint override, rejecting raw ChatGPT/Codex URLs."""
+    endpoint_id = (endpoint_id or "").strip()
+    endpoint_url = (endpoint_url or "").strip()
+    try:
+        from services.chatgpt_codex import (
+            PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+            endpoint_visible_to_owner,
+            internal_url_for_endpoint,
+            is_internal_url,
+        )
+    except Exception:
+        if endpoint_url.startswith("odysseus://chatgpt-codex/"):
+            raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+        return endpoint_url or None
+
+    if endpoint_id:
+        from core.database import ModelEndpoint
+        from src.auth_helpers import owner_filter
+        from src.endpoint_resolver import build_chat_url, normalize_base
+
+        q = db.query(ModelEndpoint).filter(
+            ModelEndpoint.id == endpoint_id,
+            ModelEndpoint.is_enabled == True,
+        )
+        if owner:
+            q = owner_filter(q, ModelEndpoint, owner)
+        ep = q.first()
+        if not ep or not endpoint_visible_to_owner(ep, owner or ""):
+            raise HTTPException(403, "Choose a registered model endpoint")
+        if getattr(ep, "provider_type", "openai_compat") == CHATGPT_CODEX_PROVIDER_TYPE:
+            return internal_url_for_endpoint(ep.id)
+        return build_chat_url(normalize_base(ep.base_url or ""))
+
+    if is_internal_url(endpoint_url):
+        raise HTTPException(403, "Choose a registered ChatGPT/Codex endpoint")
+    return endpoint_url or None
+
+
+def _chatgpt_codex_url_visible(db, endpoint_url: str | None, owner: str | None) -> bool:
+    try:
+        from services.chatgpt_codex import (
+            PROVIDER_TYPE as CHATGPT_CODEX_PROVIDER_TYPE,
+            endpoint_id_from_internal_url,
+            endpoint_visible_to_owner,
+            is_internal_url,
+        )
+    except Exception:
+        return not str(endpoint_url or "").startswith("odysseus://chatgpt-codex/")
+    if not is_internal_url(endpoint_url):
+        return True
+    endpoint_id = endpoint_id_from_internal_url(endpoint_url)
+    if not endpoint_id:
+        return False
+    try:
+        from core.database import ModelEndpoint
+        ep = db.query(ModelEndpoint).filter(
+            ModelEndpoint.id == endpoint_id,
+            ModelEndpoint.provider_type == CHATGPT_CODEX_PROVIDER_TYPE,
+            ModelEndpoint.is_enabled == True,
+        ).first()
+        return bool(ep and endpoint_visible_to_owner(ep, owner or ""))
+    except Exception:
+        return False
+
+
 def _resolve_run_endpoint(db, task: ScheduledTask, run: TaskRun) -> str:
     """Best-effort endpoint URL for reopening a task run in chat."""
+    if getattr(run, "endpoint_url", None):
+        endpoint_url = run.endpoint_url or ""
+        return endpoint_url if _chatgpt_codex_url_visible(db, endpoint_url, task.owner) else ""
+
     if getattr(task, "endpoint_url", None):
-        return task.endpoint_url or ""
+        endpoint_url = task.endpoint_url or ""
+        return endpoint_url if _chatgpt_codex_url_visible(db, endpoint_url, task.owner) else ""
 
     try:
         if getattr(task, "session_id", None):
             from core.database import Session as DbSession
             sess = db.query(DbSession).filter(DbSession.id == task.session_id).first()
-            if sess and sess.endpoint_url:
+            if sess and sess.endpoint_url and _chatgpt_codex_url_visible(db, sess.endpoint_url, task.owner):
                 return sess.endpoint_url or ""
     except Exception:
         pass
@@ -157,8 +237,19 @@ def _resolve_run_endpoint(db, task: ScheduledTask, run: TaskRun) -> str:
 
     try:
         from core.database import ModelEndpoint
-        eps = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True).all()
+        q = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True)
+        if getattr(task, "owner", None):
+            from src.auth_helpers import owner_filter
+            q = owner_filter(q, ModelEndpoint, task.owner)
+        eps = q.all()
         for ep in eps:
+            try:
+                from services.chatgpt_codex import endpoint_visible_to_owner
+                if not endpoint_visible_to_owner(ep, task.owner or ""):
+                    continue
+            except Exception:
+                if getattr(ep, "provider_type", "openai_compat") == "chatgpt_codex":
+                    continue
             cached = []
             if ep.cached_models:
                 try:
@@ -176,20 +267,25 @@ def setup_task_routes(task_scheduler) -> APIRouter:
     router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
     def _owner(request: Request):
-        return get_current_user(request)
+        return effective_user(request)
 
-    async def _generate_task_name(prompt: str) -> str:
+    async def _generate_task_name(prompt: str, owner: str | None) -> str:
         """Use LLM to generate a short task name from the prompt."""
         try:
             from src.llm_core import llm_call_async
             from core.database import Session as DbSession
             db = SessionLocal()
             try:
-                recent = db.query(DbSession).filter(
+                q = db.query(DbSession).filter(
                     DbSession.endpoint_url.isnot(None),
                     DbSession.model.isnot(None),
-                ).order_by(DbSession.created_at.desc()).first()
+                )
+                if owner:
+                    q = q.filter(DbSession.owner == owner)
+                recent = q.order_by(DbSession.created_at.desc()).first()
                 if not recent:
+                    return prompt[:50].strip()
+                if not _chatgpt_codex_url_visible(db, recent.endpoint_url, owner):
                     return prompt[:50].strip()
                 url, model = recent.endpoint_url, recent.model
             finally:
@@ -352,7 +448,7 @@ def setup_task_routes(task_scheduler) -> APIRouter:
                 from src.builtin_actions import BUILTIN_ACTION_INFO
                 name = BUILTIN_ACTION_INFO.get(req.action, req.action or "Action Task")
             elif req.prompt:
-                name = await _generate_task_name(req.prompt)
+                name = await _generate_task_name(req.prompt, user)
             else:
                 name = "Untitled Task"
 
@@ -379,6 +475,12 @@ def setup_task_routes(task_scheduler) -> APIRouter:
         task_id = str(uuid.uuid4())
         db = SessionLocal()
         try:
+            endpoint_url = _resolve_task_endpoint_override(
+                db,
+                owner=user,
+                endpoint_id=req.endpoint_id,
+                endpoint_url=req.endpoint_url,
+            )
             notifications_enabled = (
                 False if req.task_type == "action" and req.notifications_enabled is None
                 else bool(req.notifications_enabled) if req.notifications_enabled is not None
@@ -404,7 +506,7 @@ def setup_task_routes(task_scheduler) -> APIRouter:
                 status="active" if (req.trigger_type in ("event", "webhook") or next_run) else "completed",
                 output_target=req.output_target,
                 model=req.model or None,
-                endpoint_url=req.endpoint_url or None,
+                endpoint_url=endpoint_url,
                 then_task_id=req.then_task_id or None,
                 webhook_token=webhook_token,
                 notifications_enabled=notifications_enabled,
@@ -539,8 +641,13 @@ def setup_task_routes(task_scheduler) -> APIRouter:
                 task.output_target = req.output_target
             if req.model is not None:
                 task.model = req.model or None
-            if req.endpoint_url is not None:
-                task.endpoint_url = req.endpoint_url or None
+            if req.endpoint_url is not None or req.endpoint_id is not None:
+                task.endpoint_url = _resolve_task_endpoint_override(
+                    db,
+                    owner=user,
+                    endpoint_id=req.endpoint_id,
+                    endpoint_url=req.endpoint_url,
+                )
             if req.trigger_type is not None:
                 # Generate webhook token when switching to webhook trigger
                 if req.trigger_type == "webhook" and not task.webhook_token:
@@ -802,7 +909,16 @@ def setup_task_routes(task_scheduler) -> APIRouter:
                 .order_by(TaskRun.started_at.desc())\
                 .offset(offset).limit(limit).all()
             total = db.query(TaskRun).filter(TaskRun.task_id == task_id).count()
-            return {"runs": [_run_to_dict(r) for r in runs], "total": total}
+            return {
+                "runs": [
+                    {
+                        **_run_to_dict(r),
+                        "endpoint_url": _resolve_run_endpoint(db, task, r),
+                    }
+                    for r in runs
+                ],
+                "total": total,
+            }
         finally:
             db.close()
 
@@ -918,6 +1034,7 @@ def setup_task_routes(task_scheduler) -> APIRouter:
         from datetime import datetime as _dt
 
         body = await request.json()
+        user = _owner(request)
         desc = (body.get("description") or "").strip()
         if not desc:
             return {"success": False, "message": "Nothing to parse"}
@@ -947,9 +1064,9 @@ def setup_task_routes(task_scheduler) -> APIRouter:
             "use cron '0 H * * 1-5'. Keep the prompt actionable and self-contained."
         )
         try:
-            url, model, headers = resolve_endpoint("utility")
+            url, model, headers = resolve_endpoint("utility", owner=user)
             if not url:
-                url, model, headers = resolve_endpoint("default")
+                url, model, headers = resolve_endpoint("default", owner=user)
             if not (url and model):
                 return {"success": False, "message": "No model endpoint configured"}
             raw = await llm_call_async(

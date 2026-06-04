@@ -14,7 +14,7 @@ from core.database import Session as DBSession, ModelEndpoint
 from src.llm_core import normalize_model_id
 from src.endpoint_resolver import normalize_base
 from src.context_compactor import maybe_compact, trim_for_context
-from src.auth_helpers import get_current_user
+from src.auth_helpers import effective_user, get_current_user
 from src.prompt_security import untrusted_context_message
 from routes.prefs_routes import _load_for_user as load_prefs_for_user
 
@@ -78,7 +78,7 @@ def _enforce_chat_privileges(request, sess) -> None:
     which means empty allowed_models / zero cap → no-op for them.
     """
     try:
-        user = get_current_user(request)
+        user = effective_user(request)
     except Exception:
         user = None
     if not user:
@@ -188,7 +188,7 @@ async def auto_name_session(session_manager, sess):
         logger.error(f"Auto-name failed for {sess.id}: {e}\n{traceback.format_exc()}")
 
 
-def try_fallback_endpoint(sess, session_id: str) -> dict | None:
+def try_fallback_endpoint(sess, session_id: str, owner: Optional[str] = None) -> dict | None:
     """Find an alternative working endpoint when the current one fails.
 
     Returns {"model": ..., "endpoint_url": ..., "endpoint_name": ...} or None.
@@ -199,31 +199,56 @@ def try_fallback_endpoint(sess, session_id: str) -> dict | None:
     current_url = sess.endpoint_url or ""
     db = SessionLocal()
     try:
-        endpoints = db.query(ModelEndpoint).filter(
+        q = db.query(ModelEndpoint).filter(
             ModelEndpoint.is_enabled == True
-        ).all()
+        )
+        if owner:
+            from src.auth_helpers import owner_filter
+            q = owner_filter(q, ModelEndpoint, owner)
+        endpoints = q.all()
+        try:
+            from services.chatgpt_codex import endpoint_visible_to_owner
+            endpoints = [ep for ep in endpoints if endpoint_visible_to_owner(ep, owner or "")]
+        except Exception:
+            endpoints = [
+                ep for ep in endpoints
+                if getattr(ep, "provider_type", "openai_compat") != "chatgpt_codex"
+            ]
     finally:
         db.close()
 
     for ep in endpoints:
-        base = normalize_base(ep.base_url)
+        provider_type = getattr(ep, "provider_type", "openai_compat") or "openai_compat"
+        if provider_type == "chatgpt_codex":
+            from services.chatgpt_codex import internal_url_for_endpoint
+            base = internal_url_for_endpoint(ep.id)
+        else:
+            base = normalize_base(ep.base_url)
         # Skip current endpoint
         if current_url and base in current_url:
             continue
-        # Quick ping
-        ping_url = build_models_url(base)
-        headers = build_headers(ep.api_key, base)
         try:
-            r = _req.get(ping_url, headers=headers, timeout=5)
-            r.raise_for_status()
-            data = r.json()
-            models = [m.get("id") for m in (data.get("data") or []) if m.get("id")]
-            if not models:
-                models = [
-                    m.get("name") or m.get("model")
-                    for m in (data.get("models") or [])
-                    if m.get("name") or m.get("model")
-                ]
+            if provider_type == "chatgpt_codex":
+                try:
+                    models = json.loads(getattr(ep, "cached_models", None) or "[]")
+                except Exception:
+                    models = []
+                models = [str(model) for model in models] if isinstance(models, list) else []
+                headers = {}
+            else:
+                # Quick ping
+                ping_url = build_models_url(base)
+                headers = build_headers(ep.api_key, base)
+                r = _req.get(ping_url, headers=headers, timeout=5)
+                r.raise_for_status()
+                data = r.json()
+                models = [m.get("id") for m in (data.get("data") or []) if m.get("id")]
+                if not models:
+                    models = [
+                        m.get("name") or m.get("model")
+                        for m in (data.get("models") or [])
+                        if m.get("name") or m.get("model")
+                    ]
             if not models:
                 continue
             # Found a working endpoint — update session
@@ -308,7 +333,10 @@ def fire_message_event(request, webhook_manager, session_id: str, sess, message:
             "session_id": session_id, "model": sess.model, "message": message[:2000],
         }))
     from src.event_bus import fire_event
-    user = get_current_user(request)
+    try:
+        user = effective_user(request)
+    except Exception:
+        user = get_current_user(request)
     fire_event("message_sent", user)
 
 
@@ -385,7 +413,7 @@ def _match_cached_model_id(requested: str, models) -> Optional[str]:
     return None
 
 
-def _normalize_model_id_from_cache(sess) -> Optional[str]:
+def _normalize_model_id_from_cache(sess, owner: Optional[str] = None) -> Optional[str]:
     """Use stored endpoint model IDs before falling back to a live /models probe."""
     endpoint_url = getattr(sess, "endpoint_url", "") or ""
     requested = getattr(sess, "model", "") or ""
@@ -401,10 +429,30 @@ def _normalize_model_id_from_cache(sess) -> Optional[str]:
 
     db = SessionLocal()
     try:
-        endpoints = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True).all()
+        q = db.query(ModelEndpoint).filter(ModelEndpoint.is_enabled == True)
+        if owner:
+            from src.auth_helpers import owner_filter
+            q = owner_filter(q, ModelEndpoint, owner)
+        endpoints = q.all()
+        try:
+            from services.chatgpt_codex import endpoint_visible_to_owner, internal_url_for_endpoint
+        except Exception:
+            endpoint_visible_to_owner = None
+            internal_url_for_endpoint = None
         for ep in endpoints:
+            provider_type = getattr(ep, "provider_type", "openai_compat") or "openai_compat"
+            if endpoint_visible_to_owner is not None:
+                if not endpoint_visible_to_owner(ep, owner or ""):
+                    continue
+            elif provider_type == "chatgpt_codex":
+                continue
             try:
-                if normalize_base(getattr(ep, "base_url", "") or "") != session_base:
+                endpoint_base = (
+                    internal_url_for_endpoint(ep.id)
+                    if provider_type == "chatgpt_codex" and internal_url_for_endpoint is not None
+                    else normalize_base(getattr(ep, "base_url", "") or "")
+                )
+                if endpoint_base != session_base:
                     continue
             except Exception:
                 continue
@@ -475,7 +523,10 @@ async def build_chat_context(
         fire_message_event(request, webhook_manager, session_id, sess, message, compare_mode)
 
     # Resolve user prefs
-    user = get_current_user(request)
+    try:
+        user = effective_user(request)
+    except Exception:
+        user = get_current_user(request)
     uprefs = load_prefs_for_user(user)
 
     # Memory enabled?
@@ -530,7 +581,7 @@ async def build_chat_context(
 
     # Normalize model ID. Prefer cached endpoint models so group chat does not
     # re-hit slow local /models endpoints on every participant turn.
-    norm = _normalize_model_id_from_cache(sess) or normalize_model_id(sess.endpoint_url, sess.model)
+    norm = _normalize_model_id_from_cache(sess, owner=user) or normalize_model_id(sess.endpoint_url, sess.model)
     if norm:
         sess.model = norm
 
@@ -539,7 +590,7 @@ async def build_chat_context(
 
     # Auto-compact
     messages, context_length, was_compacted = await maybe_compact(
-        sess, sess.endpoint_url, sess.model, messages, sess.headers,
+        sess, sess.endpoint_url, sess.model, messages, sess.headers, owner=user,
     )
     messages = trim_for_context(messages, context_length)
 

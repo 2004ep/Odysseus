@@ -10,6 +10,7 @@ from fastapi import APIRouter, Request, HTTPException
 from core.models import ChatMessage
 from core.database import SessionLocal, ChatMessage as DbChatMessage, Session as DbSession
 from src.topic_analyzer import analyze_topics
+from src.auth_helpers import effective_user
 from routes.session_routes import _verify_session_owner
 
 logger = logging.getLogger(__name__)
@@ -527,7 +528,8 @@ def setup_history_routes(session_manager) -> APIRouter:
             )
 
             # Use utility model if available
-            util_url, util_model, util_headers = resolve_endpoint("utility")
+            owner = effective_user(request)
+            util_url, util_model, util_headers = resolve_endpoint("utility", owner=owner)
             compact_url = util_url or session.endpoint_url
             compact_model = util_model or session.model
             compact_headers = util_headers if util_url else session.headers

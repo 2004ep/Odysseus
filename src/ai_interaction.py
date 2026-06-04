@@ -58,6 +58,17 @@ def set_rag_manager(rag_mgr, personal_docs_mgr=None):
 from src.endpoint_resolver import normalize_base as _normalize_base, build_chat_url, build_headers, build_models_url
 
 
+def _cached_endpoint_model_ids(endpoint) -> list[str]:
+    raw = getattr(endpoint, "cached_models", None)
+    if not raw:
+        return []
+    try:
+        models = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return []
+    return [str(model) for model in models] if isinstance(models, list) else []
+
+
 def _resolve_model(spec: str, owner: Optional[str] = None) -> Tuple[str, str, Dict]:
     """Resolve a model specifier to (endpoint_url, model_id, headers).
 
@@ -90,17 +101,40 @@ def _resolve_model(spec: str, owner: Optional[str] = None) -> Tuple[str, str, Di
         if owner:
             query = owner_filter(query, ModelEndpoint, owner)
         endpoints = query.all()
+        try:
+            from services.chatgpt_codex import endpoint_visible_to_owner
+            endpoints = [ep for ep in endpoints if endpoint_visible_to_owner(ep, owner or "")]
+        except Exception:
+            endpoints = [
+                ep for ep in endpoints
+                if getattr(ep, "provider_type", "openai_compat") != "chatgpt_codex"
+            ]
 
         if not endpoints:
             raise ValueError("No enabled endpoints found" +
                              (f" matching '{target_endpoint_name}'" if target_endpoint_name else ""))
 
         for ep in endpoints:
-            base = _normalize_base(ep.base_url)
-            provider = _detect_provider(base)
-            headers = build_headers(ep.api_key, base)
+            provider_type = getattr(ep, "provider_type", "openai_compat") or "openai_compat"
+            if provider_type == "chatgpt_codex":
+                from services.chatgpt_codex import internal_url_for_endpoint
+                base = internal_url_for_endpoint(ep.id)
+                provider = provider_type
+                headers = {}
+            else:
+                base = _normalize_base(ep.base_url)
+                provider = _detect_provider(base)
+                headers = build_headers(ep.api_key, base)
 
-            if provider == "anthropic":
+            if provider_type == "chatgpt_codex":
+                model_ids = _cached_endpoint_model_ids(ep)
+                for mid in model_ids:
+                    if mid.lower() == model_name.lower():
+                        return build_chat_url(base), mid, headers
+                for mid in model_ids:
+                    if model_name.lower() in mid.lower() or mid.lower() in model_name.lower():
+                        return build_chat_url(base), mid, headers
+            elif provider == "anthropic":
                 # Anthropic: match against hardcoded model list
                 matched = None
                 for am in ANTHROPIC_MODELS:
@@ -520,7 +554,11 @@ async def do_list_sessions(content: str, session_id: Optional[str] = None, owner
         return {"error": str(e)}
 
 
-async def do_send_to_session(content: str, session_id: Optional[str] = None, owner: Optional[str] = None) -> Dict:
+async def do_send_to_session(
+    content: str,
+    session_id: Optional[str] = None,
+    owner: Optional[str] = None,
+) -> Dict:
     """Send a message to an existing session and get a response.
 
     Content format:
@@ -539,6 +577,19 @@ async def do_send_to_session(content: str, session_id: Optional[str] = None, own
 
     target_sid = lines[0].strip()
     message = lines[1].strip()
+
+    if owner:
+        try:
+            from src.database import SessionLocal, Session as DbSession
+            db = SessionLocal()
+            try:
+                db_sess = db.query(DbSession).filter(DbSession.id == target_sid).first()
+                if not db_sess or getattr(db_sess, "owner", None) != owner:
+                    return {"error": f"Session '{target_sid}' not found"}
+            finally:
+                db.close()
+        except Exception:
+            return {"error": f"Session '{target_sid}' not found"}
 
     sess = _session_manager.get_session(target_sid)
     if not sess:
@@ -1112,6 +1163,14 @@ async def do_list_models(content: str, session_id: Optional[str] = None, owner: 
         if owner:
             query = owner_filter(query, ModelEndpoint, owner)
         endpoints = query.all()
+        try:
+            from services.chatgpt_codex import endpoint_visible_to_owner
+            endpoints = [ep for ep in endpoints if endpoint_visible_to_owner(ep, owner or "")]
+        except Exception:
+            endpoints = [
+                ep for ep in endpoints
+                if getattr(ep, "provider_type", "openai_compat") != "chatgpt_codex"
+            ]
         if not endpoints:
             return {"results": "No enabled model endpoints configured."}
 
@@ -1119,12 +1178,21 @@ async def do_list_models(content: str, session_id: Optional[str] = None, owner: 
         total_models = 0
 
         for ep in endpoints:
-            base = _normalize_base(ep.base_url)
-            provider = _detect_provider(base)
-            headers = build_headers(ep.api_key, base)
+            provider_type = getattr(ep, "provider_type", "openai_compat") or "openai_compat"
+            if provider_type == "chatgpt_codex":
+                from services.chatgpt_codex import internal_url_for_endpoint
+                base = internal_url_for_endpoint(ep.id)
+                provider = provider_type
+                headers = {}
+            else:
+                base = _normalize_base(ep.base_url)
+                provider = _detect_provider(base)
+                headers = build_headers(ep.api_key, base)
 
             model_ids = []
-            if provider == "anthropic":
+            if provider_type == "chatgpt_codex":
+                model_ids = _cached_endpoint_model_ids(ep) or ["(endpoint offline)"]
+            elif provider == "anthropic":
                 model_ids = list(ANTHROPIC_MODELS)
             else:
                 try:
