@@ -25,13 +25,32 @@ from src.model_capability_readers.base import (
 vendor = VENDOR_LMSTUDIO
 
 
+def _loaded_instance_contexts(raw: Mapping[str, Any]) -> tuple[int, ...]:
+    contexts: list[int] = []
+    for instance in as_list(raw.get("loaded_instances")):
+        instance_payload = as_mapping(instance)
+        config = as_mapping(instance_payload.get("config"))
+        value = int_limit(instance_payload.get("context_length")) or int_limit(
+            config.get("context_length")
+        )
+        if value:
+            contexts.append(value)
+    return tuple(contexts)
+
+
 def _limits_from_model(raw: Mapping[str, Any]) -> dict[str, Any]:
     limits: dict[str, Any] = {}
-    for key in ("context_length", "max_context_length", "contextLength", "maxContextLength"):
-        value = int_limit(raw.get(key))
-        if value:
-            limits["context_tokens"] = value
-            break
+    loaded_contexts = _loaded_instance_contexts(raw)
+    loaded_context = int_limit(raw.get("loaded_context_length")) or (
+        min(loaded_contexts) if loaded_contexts else None
+    )
+    configured_context = int_limit(raw.get("context_length")) or int_limit(raw.get("contextLength"))
+    max_context = int_limit(raw.get("max_context_length")) or int_limit(raw.get("maxContextLength"))
+    context_tokens = loaded_context or configured_context or max_context
+    if context_tokens:
+        limits["context_tokens"] = context_tokens
+    if max_context and max_context != context_tokens:
+        limits["max_context_tokens"] = max_context
     return limits
 
 
@@ -44,23 +63,59 @@ def _family_from_type(raw: Mapping[str, Any]) -> str:
     return mc.FAMILY_UNKNOWN
 
 
+def _capabilities_from_native_payload(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    capabilities_payload = as_mapping(raw.get("capabilities"))
+    capabilities: list[str] = []
+    if capabilities_payload.get("vision") is True:
+        capabilities.append(mc.CAP_VISION)
+    if (
+        capabilities_payload.get("trained_for_tool_use") is True
+        or capabilities_payload.get("tools") is True
+        or capabilities_payload.get("tool_use") is True
+    ):
+        capabilities.append(mc.CAP_TOOL_CALL)
+    if capabilities_payload.get("reasoning"):
+        capabilities.append(mc.CAP_REASONING)
+    return merge_unique(capabilities)
+
+
+def _unknown_record(
+    raw: Mapping[str, Any],
+    model_id: str,
+    *,
+    endpoint_id: Any = "",
+    base_url: Any = "",
+) -> ModelCapabilityRecord:
+    return ModelCapabilityRecord(
+        vendor=VENDOR_LMSTUDIO,
+        model_id=model_id,
+        stable_model_id=stable_model_id_for(
+            VENDOR_LMSTUDIO,
+            model_id,
+            endpoint_id=endpoint_id,
+            base_url=base_url,
+        ),
+        display_name=compact_str(raw.get("display_name") or raw.get("name")) or model_id,
+        capability=mc.unknown_capability(
+            source=mc.SOURCE_PROVIDER_READER,
+            confidence=mc.CONFIDENCE_UNKNOWN,
+        ),
+        raw=raw,
+    )
+
+
 def record_from_native_model(
     raw: Mapping[str, Any],
     *,
     endpoint_id: Any = "",
     base_url: Any = "",
 ) -> ModelCapabilityRecord | None:
-    model_id = model_id_from(raw, "id", "model", "name")
+    model_id = model_id_from(raw, "key", "id", "model", "name")
     if not model_id:
         return None
 
     family = _family_from_type(raw)
-    capabilities_payload = as_mapping(raw.get("capabilities"))
-    capabilities: list[str] = []
-    if capabilities_payload.get("vision") is True:
-        capabilities.append(mc.CAP_VISION)
-    if capabilities_payload.get("tools") is True or capabilities_payload.get("tool_use") is True:
-        capabilities.append(mc.CAP_TOOL_CALL)
+    capabilities = _capabilities_from_native_payload(raw)
 
     if family == mc.FAMILY_UNKNOWN and capabilities:
         family = mc.FAMILY_CHAT
@@ -75,25 +130,34 @@ def record_from_native_model(
         input_modalities = (mc.MODALITY_TEXT,)
         output_modalities = (mc.MODALITY_TEXT,)
     else:
-        fallback = generic_openai.record_from_model(
+        return generic_openai.record_from_model(
             raw,
             vendor_id=VENDOR_LMSTUDIO,
             endpoint_id=endpoint_id,
             base_url=base_url,
+        ) or _unknown_record(
+            raw,
+            model_id,
+            endpoint_id=endpoint_id,
+            base_url=base_url,
         )
-        return fallback
 
     capability = build_capability(
         family=family,
         input_modalities=input_modalities,
         output_modalities=output_modalities,
-        capabilities=merge_unique(capabilities),
+        capabilities=capabilities,
         limits=_limits_from_model(raw),
     )
     return ModelCapabilityRecord(
         vendor=VENDOR_LMSTUDIO,
         model_id=model_id,
-        stable_model_id=stable_model_id_for(VENDOR_LMSTUDIO, model_id, endpoint_id=endpoint_id, base_url=base_url),
+        stable_model_id=stable_model_id_for(
+            VENDOR_LMSTUDIO,
+            model_id,
+            endpoint_id=endpoint_id,
+            base_url=base_url,
+        ),
         display_name=compact_str(raw.get("display_name") or raw.get("name")) or model_id,
         capability=capability,
         raw=raw,

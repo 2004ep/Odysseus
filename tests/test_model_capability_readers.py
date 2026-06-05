@@ -399,21 +399,30 @@ def test_ollama_reader_uses_generic_model_info_context_length_when_no_num_ctx():
     assert dict(record.capability.limits) == {"context_tokens": 32768}
 
 
-def test_lmstudio_reader_uses_native_capabilities_when_present():
+def test_lmstudio_reader_uses_native_v1_capabilities_when_present():
     records = lmstudio.records_from_payload(
         {
-            "data": [
+            "models": [
                 {
-                    "id": "qwen-vl",
                     "type": "llm",
-                    "capabilities": {"vision": True, "tools": True},
-                    "context_length": 65536,
+                    "key": "google/gemma-vl",
+                    "display_name": "Gemma VL",
+                    "capabilities": {
+                        "vision": True,
+                        "trained_for_tool_use": True,
+                        "reasoning": {"allowed_options": ["off", "on"], "default": "on"},
+                    },
+                    "loaded_instances": [
+                        {"config": {"context_length": 8192}},
+                        {"config": {"context_length": 4096}},
+                    ],
+                    "max_context_length": 262144,
                 },
                 {
-                    "id": "text-embedding-local",
-                    "type": "embeddings",
+                    "type": "embedding",
+                    "key": "nomic/embed",
                 },
-                {"id": "shape-without-type"},
+                {"key": "shape-without-type"},
             ]
         }
     )
@@ -421,10 +430,12 @@ def test_lmstudio_reader_uses_native_capabilities_when_present():
     assert len(records) == 3
     vision = records[0]
     assert vision.vendor == VENDOR_LMSTUDIO
+    assert vision.model_id == "google/gemma-vl"
+    assert vision.display_name == "Gemma VL"
     assert vision.capability.family == mc.FAMILY_CHAT
     assert vision.capability.modalities.input == (mc.MODALITY_TEXT, mc.MODALITY_IMAGE)
-    assert vision.capability.capabilities == (mc.CAP_VISION, mc.CAP_TOOL_CALL)
-    assert dict(vision.capability.limits) == {"context_tokens": 65536}
+    assert vision.capability.capabilities == (mc.CAP_VISION, mc.CAP_TOOL_CALL, mc.CAP_REASONING)
+    assert dict(vision.capability.limits) == {"context_tokens": 4096, "max_context_tokens": 262144}
     assert surfaces(vision) == {"chat", "vision_chat"}
 
     assert records[1].capability.family == mc.FAMILY_EMBEDDING
@@ -432,6 +443,63 @@ def test_lmstudio_reader_uses_native_capabilities_when_present():
 
     assert records[2].capability.family == mc.FAMILY_UNKNOWN
     assert surfaces(records[2]) == set()
+
+
+def test_lmstudio_reader_uses_legacy_native_v0_shape_for_family_and_limits():
+    records = lmstudio.records_from_payload(
+        {
+            "data": [
+                {
+                    "id": "local-gemma",
+                    "type": "llm",
+                    "arch": "gemma3",
+                    "loaded_context_length": 16384,
+                    "max_context_length": 32768,
+                },
+                {
+                    "id": "text-embedding-local",
+                    "type": "embeddings",
+                    "max_context_length": 2048,
+                },
+            ]
+        }
+    )
+
+    assert len(records) == 2
+    chat = records[0]
+    assert chat.vendor == VENDOR_LMSTUDIO
+    assert chat.capability.family == mc.FAMILY_CHAT
+    assert chat.capability.modalities.input == (mc.MODALITY_TEXT,)
+    assert chat.capability.capabilities == ()
+    assert dict(chat.capability.limits) == {"context_tokens": 16384, "max_context_tokens": 32768}
+    assert surfaces(chat) == {"chat"}
+
+    assert records[1].capability.family == mc.FAMILY_EMBEDDING
+    assert dict(records[1].capability.limits) == {"context_tokens": 2048}
+    assert surfaces(records[1]) == {"embeddings"}
+
+
+def test_lmstudio_openai_compatible_model_list_remains_identity_only():
+    records = lmstudio.records_from_payload(
+        {
+            "object": "list",
+            "data": [
+                {"id": "local-gemma-3-270m-it-qat-q4_k_m", "object": "model", "owned_by": "organization_owner"},
+                {"id": "text-embedding-nomic-embed-text-v1.5", "object": "model", "owned_by": "organization_owner"},
+            ],
+        }
+    )
+
+    assert len(records) == 2
+    for record in records:
+        assert record.vendor == VENDOR_LMSTUDIO
+        assert record.capability.family == mc.FAMILY_UNKNOWN
+        assert record.capability_assertions == ()
+        assert surfaces(record) == set()
+
+
+def test_lmstudio_unexpected_native_endpoint_error_yields_no_records():
+    assert lmstudio.records_from_payload({"error": "Unexpected endpoint or method. (GET /api/v1/models)"}) == ()
 
 
 def test_llamacpp_reader_merges_models_props_and_slots_payloads():
