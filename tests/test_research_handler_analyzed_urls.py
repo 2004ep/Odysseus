@@ -36,8 +36,8 @@ def test_research_report_lists_every_analyzed_url_once():
 
     assert "### Analyzed URLs" in report
     analyzed_section = report.split("### Analyzed URLs", 1)[1].split("<details>", 1)[0]
-    assert "[Good Source](https://example.com/good)" in analyzed_section
-    assert "[Low Quality Page](https://example.com/low-quality)" in analyzed_section
+    assert "1. [Good Source](https://example.com/good)" in analyzed_section
+    assert "2. [Low Quality Page](https://example.com/low-quality)" in analyzed_section
     assert analyzed_section.count("https://example.com/good") == 1
 
 

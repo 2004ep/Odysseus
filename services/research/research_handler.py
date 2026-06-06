@@ -357,7 +357,7 @@ class ResearchHandler:
                 summary = f.get("summary", "") or f.get("evidence", "")
                 if url and url not in analyzed_seen:
                     analyzed_seen.add(url)
-                    analyzed_lines.append(f"- [{title}]({url})")
+                    analyzed_lines.append(f"{len(analyzed_lines) + 1}. [{title}]({url})")
                 if url and url not in seen_urls and not is_low_quality(summary):
                     seen_urls.add(url)
                     source_lines.append(f"- [{title}]({url})")
