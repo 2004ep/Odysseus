@@ -211,3 +211,38 @@ def test_deterministic_controls_are_normalized_as_claims_not_capabilities():
     ]
     assert {control.status for control in controls} == {mc.ASSERTION_CLAIMED}
     assert {control.source for control in controls} == {mc.SOURCE_PROVIDER_READER}
+
+
+def test_reasoning_control_mechanisms_normalize_known_provider_shapes():
+    values = [
+        "think_directive",
+        "system_prompt_directive",
+        "enable_thinking",
+        "think_bool",
+        "reasoning_object",
+        "thinking_budget",
+        "reasoning_effort",
+    ]
+
+    assert [mc.normalize_reasoning_control_mechanism(value) for value in values] == [
+        mc.REASONING_CONTROL_MESSAGE_DIRECTIVE,
+        mc.REASONING_CONTROL_SYSTEM_DIRECTIVE,
+        mc.REASONING_CONTROL_TEMPLATE_KWARG,
+        mc.REASONING_CONTROL_NATIVE_BOOL,
+        mc.REASONING_CONTROL_STRUCTURED_OBJECT,
+        mc.REASONING_CONTROL_BUDGET,
+        mc.REASONING_CONTROL_EFFORT,
+    ]
+
+
+def test_reasoning_control_values_can_describe_provider_supported_auto():
+    values = ["enabled", "disabled", "adaptive", "dynamic", "provider_auto"]
+
+    assert [mc.normalize_reasoning_control_value(value) for value in values] == [
+        mc.REASONING_CONTROL_VALUE_ON,
+        mc.REASONING_CONTROL_VALUE_OFF,
+        mc.REASONING_CONTROL_VALUE_AUTO,
+        mc.REASONING_CONTROL_VALUE_AUTO,
+        mc.REASONING_CONTROL_VALUE_AUTO,
+    ]
+    assert mc.normalize_reasoning_control_value("message_directive") == ""
