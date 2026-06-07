@@ -1508,8 +1508,9 @@ class TaskScheduler:
             try:
                 from core.models import ChatMessage as MemMsg
                 sess_obj = self._session_manager.get_session(session_id)
-                sess_obj.history.append(MemMsg(role="user", content=user_msg.content, metadata=meta))
-                sess_obj.history.append(MemMsg(role="assistant", content=assistant_msg.content, metadata=meta))
+                async with self._session_manager.session_lock(session_id):
+                    sess_obj.history.append(MemMsg(role="user", content=user_msg.content, metadata=meta))
+                    sess_obj.history.append(MemMsg(role="assistant", content=assistant_msg.content, metadata=meta))
             except Exception:
                 pass
 
