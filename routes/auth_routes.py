@@ -291,9 +291,22 @@ def setup_auth_routes(auth_manager: AuthManager) -> APIRouter:
         if new_username in auth_manager.users:
             raise HTTPException(409, "Username already taken")
 
-        # Usernames are ownership keys for user data. Rename the common
-        # owner-scoped DB rows before changing auth so the account keeps
-        # access to its sessions, docs, email accounts, tasks, etc.
+        # Atomically update the auth store (in-memory users dict + live session
+        # tokens) BEFORE touching any persistent data.  This ensures:
+        #   1. If rename_user fails (race: another request just created
+        #      new_username), we abort before the DB is touched -- no state skew.
+        #   2. The DB commit that follows happens with old_username already gone
+        #      from self.users and all session tokens already re-pointed to
+        #      new_username, so there is no window where the user's session token
+        #      resolves to a username that no longer exists in self.users
+        #      (which would trigger the orphan-drop in get_username_for_token and
+        #      make the user appear to lose all their chats / data).
+        ok = auth_manager.rename_user(old_username, new_username, user)
+        if not ok:
+            raise HTTPException(400, "Cannot rename user")
+
+        # Usernames are ownership keys for user data.  Rename all owner-scoped
+        # DB rows now that auth has been updated.
         try:
             from sqlalchemy import func
             from core.database import Base, SessionLocal
@@ -334,10 +347,6 @@ def setup_auth_routes(auth_manager: AuthManager) -> APIRouter:
                     _save_prefs(prefs)
         except Exception as e:
             logger.warning("Failed to rename user prefs %s -> %s: %s", old_username, new_username, e)
-
-        ok = auth_manager.rename_user(old_username, new_username, user)
-        if not ok:
-            raise HTTPException(400, "Cannot rename user")
         # The owner-rename loop above updated ApiToken.owner in the DB, but the
         # bearer-token cache still maps each token to the OLD owner. Without
         # refreshing it, the renamed user's API tokens resolve to the old (now
