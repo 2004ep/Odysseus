@@ -419,9 +419,16 @@ async def execute_api_call(
         else:
             formatted = response.text
 
-        # Truncate
-        if len(formatted) > 12000:
-            formatted = formatted[:12000] + "\n... (truncated)"
+        # Truncate at a reasonable limit for LLM context.
+        # If the response is JSON, try to cut at a clean boundary.
+        if len(formatted) > 50000:
+            original_len = len(formatted)
+            cut = formatted[:50000]
+            # Try to find the last complete JSON object/array
+            last_brace = max(cut.rfind("}"), cut.rfind("]"))
+            if last_brace > 40000:
+                cut = cut[: last_brace + 1]
+            formatted = cut + "\n... (truncated, {} chars total)".format(original_len)
 
         output = f"HTTP {status}\n{formatted}"
 
